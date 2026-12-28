@@ -5,7 +5,14 @@ export interface PageInfo {
   endCursor?: string;
 }
 
-export type CursorObject = { slug: string; order: { [key: string]: string } };
+export type CursorObject = {
+  slug: string;
+  order: { [key: string]: string };
+  // Value and value source of the index line, to tell apart the lines of a
+  // record that has several values.
+  v?: string;
+  vs?: string;
+};
 
 /**
  * Create PageInfo.
