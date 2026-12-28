@@ -5,7 +5,7 @@ import {
 import { joinPath, tail, toI, toP, trimSlash } from "./utils/path.js";
 import { readJsonlStream, readListStream } from "./utils/stream.js";
 import { PrefixIndexLine } from "./utils/typs.js";
-import { decodeCursor } from "./utils/pagenation.js";
+import { CursorObject, decodeCursor } from "./utils/pagenation.js";
 import { cacheAsyncGen } from "./utils/cache.js";
 import { CacheProvider } from "./cache/CacheProvider.js";
 import { getPrefixIndexPath } from "./constants.js";
@@ -64,13 +64,8 @@ export class PrefixTreeWalker implements IIndexReader {
         indexPath,
         reverseInFile
       )) {
-        if (!countable && targetSlug) {
-          if (
-            Object.prototype.hasOwnProperty.call(
-              prefixIndexLine.ref,
-              targetSlug
-            )
-          ) {
+        if (!countable && cursorObject) {
+          if (this.isCursorLine(prefixIndexLine, cursorObject)) {
             countable = true;
             continue;
           }
@@ -121,13 +116,8 @@ export class PrefixTreeWalker implements IIndexReader {
         indexPath,
         reverseInFile
       )) {
-        if (!countable && targetSlug) {
-          if (
-            Object.prototype.hasOwnProperty.call(
-              prefixIndexLine.ref,
-              targetSlug
-            )
-          ) {
+        if (!countable && cursorObject) {
+          if (this.isCursorLine(prefixIndexLine, cursorObject)) {
             countable = true;
             continue;
           }
@@ -138,6 +128,19 @@ export class PrefixTreeWalker implements IIndexReader {
         }
       }
     }
+  }
+
+  /**
+   * Whether the line is the one the cursor points to.
+   * A record with several values has one line per value, so the slug alone is
+   * not enough. Cursors issued before `v` was added are matched by slug only.
+   */
+  private isCursorLine(line: PrefixIndexLine, cursor: CursorObject): boolean {
+    if (!Object.prototype.hasOwnProperty.call(line.ref, cursor.slug)) {
+      return false;
+    }
+    if (cursor.v === undefined) return true;
+    return line.v === cursor.v && line.vs === cursor.vs;
   }
 
   /**

@@ -128,10 +128,14 @@ describe("orderBy across index depths (#55)", () => {
         expect(decodeCursor(first.pageInfo.startCursor!)).toEqual({
           slug: `item${values.indexOf(expected[start])}`,
           order: { name: getPrefixIndexPath(expected[start], depth) },
+          v: expected[start],
+          vs: `item${values.indexOf(expected[start])}`,
         });
         expect(decodeCursor(first.pageInfo.endCursor!)).toEqual({
           slug: `item${values.indexOf(expected[end - 1])}`,
           order: { name: getPrefixIndexPath(expected[end - 1], depth) },
+          v: expected[end - 1],
+          vs: `item${values.indexOf(expected[end - 1])}`,
         });
         backward.unshift(...first.data.map(item => item.name));
         cursor = first.pageInfo.startCursor;

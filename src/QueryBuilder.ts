@@ -247,6 +247,15 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
         throw new Error(`[${this.sourceName}] needs index: ${orderByKey}`);
       }
 
+      const depth = rsc.indexes![orderByKey].depth;
+      const encodeLineCursor = (item: PrefixIndexLine) =>
+        encodeCursor({
+          order: { [orderByKey]: getPrefixIndexPath(item.v, depth) },
+          slug: Object.keys(item.ref).at(-1)!,
+          v: item.v,
+          vs: item.vs,
+        });
+
       const indexDir = rsc.indexes![orderByKey].dir;
       const isDesc = this._orderByDirection === "desc";
       const isAfter = this._cursorDirection === "after";
@@ -298,8 +307,8 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
       pageInfo = {
         hasPreviousPage,
         hasNextPage,
-        startCursor: encodeCursorCallback(page[0]),
-        endCursor: encodeCursorCallback(page[page.length - 1]),
+        startCursor: encodeLineCursor(page[0]),
+        endCursor: encodeLineCursor(page[page.length - 1]),
       };
     } else {
       return empty;
