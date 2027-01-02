@@ -29,43 +29,47 @@ type Scenario = {
   foreignKey: "slug" | "code" | "meta.code";
   localKey: "g" | "parent";
   arrayLinks?: boolean;
+  fixedLinks?: boolean;
 };
 type Row = [field: typeof fields[number], value: string, vs: string, article: string];
 
 const keys = (key: Keys) => typeof key === "string" ? [key] : key;
 
-function expectedRows(input: Input, { type, mode, foreignKey }: Scenario): string[] {
-  const rows: Row[] = [];
-  const links = [...input.m].sort((a, b) => a.slug.localeCompare(b.slug));
-  const targets = [...input.t].sort((a, b) => a.slug.localeCompare(b.slug));
+function expectedTargets(input: Input, { type, foreignKey }: Scenario, article: Article): Target[] {
+  const bySlug = (a: { slug: string }, b: { slug: string }) => a.slug < b.slug ? -1 : Number(a.slug > b.slug);
+  const links = [...input.m].sort(bySlug);
+  const targets = [...input.t].sort(bySlug);
+  const lookup = (key: string) => targets.filter((target) =>
+    keys(foreignKey === "meta.code" ? target.meta.code : target[foreignKey]).includes(key));
+  const related = keys(article.parent).flatMap((key) => type.endsWith("Through")
+    ? links.filter(({ owner }) => keys(owner).includes(key)).flatMap(({ dest }) => keys(dest).flatMap(lookup))
+    : lookup(key));
+  return type.startsWith("hasOne") ? related.slice(0, 1) : [...new Set(related)];
+}
 
+function expectedRows(input: Input, scenario: Scenario): string[] {
+  const rows: Row[] = [];
   for (const article of input.p) {
-    // 0.15.0 visits local keys in order, then matching records in file order.
-    // These fixtures use slug order for ties. Through joins also visit dest keys in order.
-    const lookup = (key: string) => targets.filter((target) =>
-      keys(foreignKey === "meta.code" ? target.meta.code : target[foreignKey]).includes(key));
-    const related = keys(article.parent).flatMap((key) => type.endsWith("Through")
-      ? links.filter(({ owner }) => keys(owner).includes(key)).flatMap(({ dest }) => keys(dest).flatMap(lookup))
-      : lookup(key));
-    // Only hasOne and hasOneThrough take the first hit. Repeated keys do not create duplicate rows.
-    const selected = type.startsWith("hasOne") ? related.slice(0, 1) : [...new Set(related)];
+    const selected = expectedTargets(input, scenario, article);
     for (const target of selected) {
       rows.push(["g.name", target.name, target.slug, article.slug]);
       rows.push(["g.length", String(target.length), target.slug, article.slug]);
     }
-    if (mode === "callback") {
+    if (scenario.mode === "callback") {
       rows.push(["g.name", `computed-${article.note}-${selected.map(({ name }) => name).join("-")}`, article.slug, article.slug]);
     }
   }
   return [...new Set(rows.map((row) => JSON.stringify(row)))].sort();
 }
 
-function files(input: Input, { type, localKey, arrayLinks }: Scenario) {
+function files(input: Input, { type, localKey, arrayLinks, fixedLinks }: Scenario) {
   const result: Record<string, unknown> = {};
   for (const { slug, parent, note } of input.p) result[`p/${slug}.json`] = { [localKey]: parent, note };
   for (const { slug, ...target } of input.t) result[`t/${slug}.json`] = target;
   if (type.endsWith("Through")) {
-    if (arrayLinks) {
+    if (fixedLinks) {
+      result["m.json"] = input.m;
+    } else if (arrayLinks) {
       const ordered = [...input.m].sort((a, b) => a.slug.localeCompare(b.slug));
       result["m/left.json"] = ordered.filter(({ slug }) => slug !== input.moved);
       result["m/right.json"] = ordered.filter(({ slug }) => slug === input.moved);
@@ -88,7 +92,7 @@ function check(scenario: Scenario, inputs: readonly Input[], label: string) {
       p: { ...source("p/*.json", mode === "index" ? indexes : {}), relations: { g: relation },
         ...(mode === "index" ? {} : { customIndex: indexes }) },
       t: source("t/*.json"),
-      ...("through" in relation ? { m: source("m/*.json") } : {}),
+      ...("through" in relation ? { m: source(scenario.fixedLinks ? "m.json" : "m/*.json") } : {}),
     } };
     const customIndexers = mode === "callback" ? {
       "p.g.name": (row: SourceRecord) => {
@@ -137,6 +141,12 @@ function check(scenario: Scenario, inputs: readonly Input[], label: string) {
         };
         await Promise.all([rebuild(), update()]);
 
+        // A slug join requires each referenced record to exist. Wildcard array
+        // elements also lack a path that loadBySlug can derive from their slug.
+        const targetSlugs = new Set(input.t.map(({ slug }) => slug));
+        const joinKeys = type.endsWith("Through") ? input.m.flatMap(({ dest }) => keys(dest))
+          : input.p.flatMap(({ parent }) => keys(parent));
+        const canJoin = !scenario.arrayLinks && (foreignKey !== "slug" || joinKeys.every((key) => targetSlugs.has(key)));
         const expected = expectedRows(input, scenario);
         const expectedEntries = expected.map((row) => JSON.parse(row) as Row);
         const oldAndNew = [...previousRows.map((row) => JSON.parse(row) as Row), ...expectedEntries];
@@ -150,6 +160,36 @@ function check(scenario: Scenario, inputs: readonly Input[], label: string) {
               const hits = expectedField.filter(([, value]) => value === term).map(([, , , slug]) => slug);
               const { data } = await query.from<SourceRecord, typeof field>("p").where(field, "eq", term).exec();
               expect(data.map(({ slug }) => slug).sort(), `${kind} ${field} eq ${term}`).toEqual([...new Set(hits)].sort());
+              if (field !== "g.name" || !canJoin || (kind === "full" && !scenario.fixedLinks)) return;
+              const single = type.startsWith("hasOne");
+              const joined = (g: unknown) => {
+                if (!single) return [...new Set((g as Target[]).map(({ slug }) => slug))].sort();
+                const target = g as Target | null;
+                return target && { slug: target.slug, name: target.name };
+              };
+              const wanted = [...new Set(hits)].sort().map((slug) => {
+                const article = input.p.find((row) => row.slug === slug)!;
+                const targets = expectedTargets(input, scenario, article);
+                return { slug, g: joined(single ? targets[0] ?? null : targets) };
+              });
+              await Promise.all((["asc", "desc"] as const).map(async (direction) => {
+                const ordered = direction === "asc" ? wanted : [...wanted].reverse();
+                const search = query.from<SourceRecord, "g.name" | "slug">("p").join("g")
+                  .where(field, "eq", term).orderBy("slug", direction);
+                const summarize = (rows: SourceRecord[]) => rows.map(({ slug, g }) => ({ slug, g: joined(g) }));
+                const label = `${kind} join ${term} ${direction}`;
+                expect(summarize((await search.exec()).data), label).toEqual(ordered);
+                let cursor: string | undefined;
+                const paged = [];
+                for (let i = 0; i < ordered.length; i++) {
+                  const page = await search.pageSize(1).cursor(cursor).exec();
+                  expect(summarize(page.data), label).toEqual(ordered.slice(i, i + 1));
+                  expect(page.pageInfo.hasNextPage, label).toBe(i + 1 < ordered.length);
+                  paged.push(...page.data.map(({ slug }) => slug));
+                  cursor = page.pageInfo.endCursor;
+                }
+                expect(new Set(paged).size, label).toBe(paged.length);
+              }));
             }));
           }));
         }
@@ -167,7 +207,8 @@ function randomInputs(caseSeed: number, arrayLinks: boolean): Input[] {
   const key = (): Keys => pick([pick(slugs), [pick(slugs), pick(slugs), pick(slugs)]]);
   const article = (slug: string, note: number): Article => ({ slug, parent: key(), note });
   const target = (slug: string): Target => ({ slug, code: key(), meta: { code: key() }, name: pick(names), length: pick(lengths) });
-  const link = (slug: string): Link => ({ slug, owner: key(), dest: key() });
+  const shared = pick(slugs);
+  const link = (slug: string): Link => ({ slug, owner: [shared, ...keys(key())], dest: key() });
   const first = pick(slugs);
   const second = pick(slugs.filter((slug) => slug !== first));
   const third = slugs.find((slug) => slug !== first && slug !== second)!;
@@ -197,9 +238,9 @@ it.concurrent.each(Array.from({ length: runs }, (_, run) => run))("randomized re
     mode: modes[Math.floor(run / types.length) % modes.length],
     foreignKey: (["slug", "code", "meta.code"] as const)[(run + Math.floor(run / 6)) % 3],
     localKey: (["parent", "g"] as const)[(run + Math.floor(run / 6)) % 2],
-    arrayLinks: types[run % types.length].endsWith("Through") && (run + Math.floor(run / 6)) % 2 === 0,
+    arrayLinks: types[run % types.length].endsWith("Through") && (run + Math.floor(run / 6)) % 2 !== 0,
   };
-  await check(scenario, randomInputs(caseSeed, scenario.arrayLinks), `seed=${seed} caseSeed=${caseSeed}`);
+  await check({ ...scenario, fixedLinks: scenario.type.endsWith("Through") && !scenario.arrayLinks }, randomInputs(caseSeed, scenario.arrayLinks), `seed=${seed} caseSeed=${caseSeed}`);
 });
 
 const oldTarget: Target = { slug: "a", code: "a", meta: { code: "a" }, name: "red", length: 7 };
@@ -217,3 +258,13 @@ it.each([
     inputs: [collision, { ...collision, p: [{ ...collision.p[0], note: 1 }] }] },
 ] as const)("$label", ({ label, type, localKey, inputs }) =>
   check({ type, localKey, mode: "custom", foreignKey: "slug" }, inputs, label));
+
+it.each(["hasOneThrough", "hasManyThrough"] as const)("review14 2.2 joins %s from an unsorted fixed file", (type) => {
+  const input: Input = {
+    p: [{ slug: "p", parent: "x", note: 1 }, { slug: "q", parent: "x", note: 1 }],
+    t: [{ ...oldTarget, name: "Apple" }, { ...newTarget, name: "Berry" }],
+    m: [{ slug: "b", owner: "x", dest: "b" }, { slug: "a", owner: "x", dest: "a" }],
+  };
+  return check({ type, mode: "index", foreignKey: "slug", localKey: "parent", fixedLinks: true },
+    [input, { ...input, p: [{ ...input.p[0], note: 2 }, input.p[1]] }], "review14 2.2");
+});

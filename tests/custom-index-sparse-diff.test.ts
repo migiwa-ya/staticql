@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { defineStaticQL, type DiffEntry, type StaticQLConfig } from "../src/index.js";
 import { extractDiff } from "../src/diff/extractDiff.js";
+import { registerParser } from "../src/parser/index.js";
 import type { SourceRecord } from "../src/types.js";
 import { fileDiff, indexRows, inWorkspace, source, writeJson } from "./property-fixture.js";
 
@@ -304,4 +305,90 @@ it.each(["DA", "AD"])("moves an element between array files whose diff yields %s
   expect(await indexRows(repository, "p.tags")).toEqual(['["New","a","a"]', '["Other","b","b"]']);
   expect((await sql.from<SourceRecord, "tags">("p").where("tags", "eq", "Old").exec()).data.map(({ slug }) => slug)).toEqual([]);
   expect((await sql.from<SourceRecord, "tags">("p").where("tags", "eq", "New").exec()).data.map(({ slug }) => slug)).toEqual(["a"]);
+}));
+
+registerParser("bigint-json", ({ rawContent }) =>
+  JSON.parse(String(rawContent), (key, value) => key === "id" ? BigInt(value) : value));
+
+it.each([
+  { name: "key order", type: "json", before: '{"en":"Old","ja":"New"}', after: '{"ja":"New","en":"Old"}',
+    value: (row: SourceRecord) => Object.values(row)[0] },
+  { name: "undefined key", type: "yaml", before: "title: Test\n", after: "title: Test\nmemo:\n",
+    value: (row: SourceRecord) => Object.hasOwn(row, "memo") ? "New" : "Old" },
+  { name: "negative zero", type: "json", before: '{"n":0}', after: '{"n":-0}',
+    value: (row: SourceRecord) => Object.is(row.n, -0) ? "New" : "Old" },
+  { name: "infinity", type: "json", before: '{"n":null}', after: '{"n":1e400}',
+    value: (row: SourceRecord) => row.n === Infinity ? "New" : "Old" },
+  { name: "bigint", type: "bigint-json", before: '{"id":"9007199254740992"}', after: '{"id":"9007199254740993"}',
+    value: (row: SourceRecord) => row.id === 9007199254740993n ? "New" : "Old" },
+  { name: "undefined key on a related article", type: "yaml", before: "title: Test\n", after: "title: Test\nmemo:\n",
+    value: (row: SourceRecord) => row.g && (Object.hasOwn(row.g as SourceRecord, "memo") ? "New" : "Old"), related: true },
+])("extracts a change in $name", async ({ type, before, after, value, related }) => inWorkspace(async (repo) => {
+  const path = related ? "t/a.yaml" : "p/a.data";
+  const config: StaticQLConfig = { sources: {
+    p: {
+      ...source(related ? "p/*.json" : "p/*.data"),
+      type: related ? "json" : type,
+      customIndex: { label: {} },
+      ...(related && { relations: { g: { type: "hasOne", to: "t", localKey: "parent", foreignKey: "slug" } } }),
+    },
+    ...(related && { t: { ...source("t/*.yaml"), type } }),
+  } };
+  const repository = repo("article");
+  const sql = defineStaticQL(config)({
+    repository,
+    options: type === "bigint-json" ? { validator: { validate: (row) => {
+      expect(typeof (row as SourceRecord).id).toBe("bigint");
+    } } } : undefined,
+  });
+  const customIndexers = { "p.label": value };
+  if (related) await writeJson(repository, { "p/a.json": { parent: "a" } });
+  await repository.writeFile(path, before);
+  await sql.saveIndexes(customIndexers);
+  const diff = await fileDiff(config, path, before, after, {
+    encode: (raw) => raw,
+    customIndexers,
+  });
+  expect(diff.map(({ status, source }) => [status, source])).toEqual([["M", related ? "t" : "p"]]);
+  await repository.writeFile(path, after);
+  await sql.getIndexer(customIndexers).updateIndexesForFiles(JSON.parse(JSON.stringify(diff)));
+  expect(await indexRows(repository, "p.label")).toEqual(['["New","a","a"]']);
+}));
+
+it.each(["constructor", "toString", "valueOf"] as const)("indexes and updates the %s field", async (field) => inWorkspace(async (repo) => {
+  const config: StaticQLConfig = { sources: { p: {
+    ...source("p/*.json", { [field]: {} }),
+    schema: { type: "object", properties: { [field]: { type: ["string", "null"] } } },
+  } } };
+  const repository = repo("named-field");
+  const sql = defineStaticQL(config)({ repository });
+  const record = (value: string | null) => ({ [field]: value });
+  const path = "p/a.json";
+  await writeJson(repository, { [path]: record(null), "p/b.json": record("Middle") });
+  await sql.saveIndexes();
+  const query = () => sql.from<SourceRecord, typeof field>("p");
+  const check = async (rows: string[], term: string, hits: string[], ordered: string[]) => {
+    expect(await indexRows(repository, `p.${field}`)).toEqual(rows);
+    expect((await query().where(field, "eq", term).exec()).data.map(({ slug }) => slug)).toEqual(hits);
+    expect((await query().orderBy(field, "asc").exec()).data.map(({ slug }) => slug)).toEqual(ordered);
+  };
+  const middle = '["Middle","b","b"]';
+  await check([middle], "Middle", ["b"], ["b"]);
+  let before: Record<string, string | null> | undefined = record(null);
+  for (const [status, after, rows, term, hits, ordered] of [
+    ["M", record("First"), ['["First","a","a"]', middle], "First", ["a"], ["a", "b"]],
+    ["M", record("Z"), [middle, '["Z","a","a"]'], "Z", ["a"], ["b", "a"]],
+    ["M", record(null), [middle], "Z", [], ["b"]],
+    ["D", undefined, [middle], "Middle", ["b"], ["b"]],
+    ["A", record("First"), ['["First","a","a"]', middle], "First", ["a"], ["a", "b"]],
+    ["D", undefined, [middle], "First", [], ["b"]],
+  ] as const) {
+    const diff = await fileDiff(config, path, before, after);
+    expect(diff.map((change) => change.status)).toEqual([status]);
+    if (after) await writeJson(repository, { [path]: after });
+    else await repository.removeFile(path);
+    await sql.getIndexer().updateIndexesForFiles(JSON.parse(JSON.stringify(diff)));
+    await check([...rows], term, [...hits], [...ordered]);
+    before = after;
+  }
 }));

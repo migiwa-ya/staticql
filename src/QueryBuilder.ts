@@ -420,6 +420,7 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
     const uniqueSlugs = Array.from(new Set(
       relationIndexes.flatMap((index) => Object.keys(index.ref))
     ));
+    if (directRel.type === "hasOne") uniqueSlugs.sort(compareOrdinal);
     const foreignData = await this.loader.loadBySlugs(directRel.to, uniqueSlugs);
 
     return result.map((row, index) => {
@@ -473,10 +474,11 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
         this.resolver.resolveOne(rel.through)
       )) ?? [];
 
-    const throughData = await this.loader.loadBySlugs(
-      rel.through,
-      this.sortRelationIndexes(uniqueSourceIndexes).map((index) => Object.keys(index.ref)).flat()
-    );
+    const single = rel.type === "hasOneThrough";
+    const throughSlugs = (single ? uniqueSourceIndexes : this.sortRelationIndexes(uniqueSourceIndexes))
+      .flatMap((index) => Object.keys(index.ref));
+    if (single) throughSlugs.sort(compareOrdinal);
+    const throughData = await this.loader.loadBySlugs(rel.through, throughSlugs);
 
     const targetSlugs = throughData.flatMap((t) =>
       resolveField(t, rel.throughLocalKey)
@@ -490,10 +492,10 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
         this.resolver.resolveOne(rel.to)
       )) ?? [];
 
-    const targetData = await this.loader.loadBySlugs(
-      rel.to,
-      this.sortRelationIndexes(uniqueTargetIndexes).map((index) => Object.keys(index.ref)).flat()
-    );
+    const relatedSlugs = (single ? uniqueTargetIndexes : this.sortRelationIndexes(uniqueTargetIndexes))
+      .flatMap((index) => Object.keys(index.ref));
+    if (single) relatedSlugs.sort(compareOrdinal);
+    const targetData = await this.loader.loadBySlugs(rel.to, relatedSlugs);
 
     return result.map((row, index) => {
       const relValue = resolveThroughRelation(

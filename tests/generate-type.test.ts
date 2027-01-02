@@ -186,3 +186,17 @@ describe("generate-types", () => {
     })).rejects.toThrow(/PostsRelation_MainAuthor/);
   });
 });
+
+it("generates types for indexed fields named after Object properties", async () => {
+  const fields = ["constructor", "toString", "valueOf", "__proto__"];
+  const file = await generateFixture("object-properties", {
+    p: {
+      schema: { type: "object", properties: Object.fromEntries(fields.map((field) =>
+        [field, { type: ["string", "null"] }])) },
+      index: Object.fromEntries(fields.map((field) => [field, {}])),
+    },
+  });
+  const content = fs.readFileSync(file, "utf-8");
+  expect(ts.getPreEmitDiagnostics(ts.createProgram([file], { noEmit: true, strict: true, types: [] }))).toEqual([]);
+  for (const field of fields) expect(content).toContain(`${field}?: Index<string> | null`);
+});

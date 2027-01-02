@@ -1,4 +1,5 @@
 import { realpath } from "node:fs/promises";
+import { inspect, type InspectOptions } from "node:util";
 import path from "path";
 import { parseByType } from "../parser/index.js";
 import { DiffEntry, StaticQLConfig, Validator } from "../index.js";
@@ -97,6 +98,23 @@ function customRelativePath(filePath: string, baseDir: string): string {
   const logical = file.replace(/^\/+/, "").replace(/^\.\//, "");
   return base && base !== "." && !base.startsWith("/") && logical.startsWith(base + "/")
     ? logical.slice(base.length + 1) : logical;
+}
+
+function sameArticle(record: unknown, previous: unknown): boolean {
+  const options: InspectOptions = {
+    depth: null,
+    maxArrayLength: null,
+    maxStringLength: null,
+    breakLength: Infinity,
+    compact: true,
+    customInspect: false,
+    sorted: false,
+  };
+  try {
+    return inspect(record, options) === inspect(previous, options);
+  } catch {
+    return false;
+  }
 }
 
 export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
@@ -290,7 +308,7 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
       oldRec &&
       !becameEmpty &&
       (compareArticles.has(rsc.name)
-        ? sameBody && JSON.stringify(rec) === JSON.stringify(oldRec)
+        ? sameBody && sameArticle(rec, oldRec)
         : JSON.stringify(fields) === JSON.stringify(oldFields))
     )
       return;

@@ -227,7 +227,8 @@ export class IndexBuilder {
     const previousRef = async (rsc: RSC, slug: string) => {
       const path = slugIndexPath(rsc, slug);
       if (!path) return undefined;
-      return (await previousRows(path)).get(slug)?.find((line) => line.v === slug)?.ref[slug];
+      const ref = (await previousRows(path)).get(slug)?.find((line) => line.v === slug)?.ref;
+      return ref && Object.hasOwn(ref, slug) ? ref[slug] : undefined;
     };
     const previousFieldRows = async (rsc: RSC, slug: string, field: string) => {
       const index = rsc.indexes?.[field];
@@ -775,7 +776,8 @@ export class IndexBuilder {
             const paths = new Map<string, Set<string>>();
             previousPrefixes.set(slug, paths);
             for (const [field, index] of Object.entries(rsc.indexes)) {
-              const prefixes = previous[field] ?? [];
+              if (!Object.hasOwn(previous, field)) continue;
+              const prefixes = previous[field];
               if (prefixes.length) paths.set(field, new Set(prefixes));
               for (const prefix of prefixes) {
                 const path = toI(index.dir, prefix);
