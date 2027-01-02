@@ -227,10 +227,8 @@ async function generateGzipFiles(indexDir: string) {
  * This can be used for prefetching or cache warming.
  */
 async function generateManifest(indexDir: string, outputDir: string) {
-  if (!existsSync(indexDir)) return;
-
   logger.info("Generating manifest...");
-  const files = await walkDir(indexDir);
+  const files = existsSync(indexDir) ? await walkDir(indexDir) : [];
   const relativePaths = files
     .filter((f) => f.endsWith(".jsonl") && !f.endsWith(".gz"))
     .map((f) => path.relative(path.resolve(outputDir), f));
