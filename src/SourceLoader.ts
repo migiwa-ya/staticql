@@ -135,48 +135,37 @@ export class SourceLoader<T extends SourceRecord> {
   }
 
   /**
-   * Parses and validates a single file.
+   * Parses a file and derives the slug for a single record from its source path.
    * Checks slug consistency for wildcard patterns. For single-file patterns,
    * sets the slug from the file name, overriding any slug in the record.
    *
-   * @param filePath - Logical file path (may include pattern).
+   * @param filePath - Logical file path.
    * @param rsc - The resolved source configuration.
-   * @param fullPath - Actual resolved file path.
-   * @returns Parsed and validated record and raw data.
-   * @throws If the slug is inconsistent or unsupported type.
+   * @returns Parsed content and raw data.
+   * @throws If the slug is inconsistent or the source type is unsupported.
    */
   private async parseFile(
     filePath: string,
     rsc: RSC
   ): Promise<{ parsed: T; raw: string }> {
-    if (await this.cache.has(filePath)) {
-      const cached = await this.cache.get<{ parsed: T; raw: string }>(filePath);
-      if (cached) return cached;
-    }
+    const cacheKey = JSON.stringify([rsc.name, filePath]);
+    const cached = await this.cache.get<{ parsed: T; raw: string }>(cacheKey);
+    if (cached) return cached;
 
-    let raw = await this.repository.readFile(filePath);
-    let parsed = await parseByType(rsc.type, { rawContent: raw });
+    const raw = await this.repository.readFile(filePath);
+    const parsed = await parseByType(rsc.type, { rawContent: raw });
 
-    if (
-      !Array.isArray(parsed) &&
-      typeof parsed === "object" &&
-      parsed !== null
-    ) {
+    if (!Array.isArray(parsed) && typeof parsed === "object" && parsed !== null) {
       const slugFromPath = Resolver.getSlugFromPath(rsc.pattern, filePath);
-      const parsedObj = parsed as Record<string, unknown>;
-
-      if (!rsc.pattern.includes("*") || !parsedObj.slug) {
-        parsedObj.slug = slugFromPath;
-      } else if (!slugFromPath.includes(String(parsedObj.slug))) {
+      if (rsc.pattern.includes("*") && parsed.slug && !slugFromPath.includes(String(parsed.slug))) {
         throw new Error(
-          `Slug mismatch: expected "${slugFromPath}", got "${parsedObj.slug}" in ${filePath}`
+          `Slug mismatch: expected "${slugFromPath}", got "${parsed.slug}" in ${filePath}`
         );
       }
-
-      parsed = parsedObj;
+      parsed.slug = slugFromPath;
     }
 
-    await this.cache.set(filePath, { parsed, raw });
+    await this.cache.set(cacheKey, { parsed, raw });
 
     return { parsed, raw };
   }
