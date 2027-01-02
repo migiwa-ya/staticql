@@ -1,0 +1,364 @@
+import { afterEach, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { defineStaticQL, StaticQLConfig } from "../src/index.js";
+import { FsRepository } from "../src/repository/FsRepository.js";
+import { MultiRepository } from "../src/repository/MultiRepository.js";
+import { NotFoundError } from "../src/repository/errors.js";
+import { readJsonlStream, readListStream } from "../src/utils/stream.js";
+
+const roots: string[] = [];
+const source = (name: string) => ({
+  type: "json" as const,
+  pattern: `${name}/*.json`,
+  schema: { type: "object" },
+  index: { name: { indexDepth: 2 as const } },
+});
+const config = { sources: { s: source("s") } };
+
+afterEach(() => {
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
+
+function fixture(settings: StaticQLConfig = config) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "staticql-index-update-"));
+  roots.push(root);
+  const repository = new FsRepository(root);
+  for (const name of Object.keys(settings.sources)) fs.mkdirSync(path.join(root, name));
+  const sql = defineStaticQL(settings)({ repository });
+  return { root, repository, sql };
+}
+
+function snapshot(root: string, relative = "index"): Record<string, string> {
+  const dir = path.join(root, relative);
+  if (!fs.existsSync(dir)) return {};
+  return Object.fromEntries(fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const name = path.join(relative, entry.name);
+    return entry.isDirectory()
+      ? Object.entries(snapshot(root, name))
+      : [[name, fs.readFileSync(path.join(root, name), "utf8")]];
+  }));
+}
+
+async function expectFull(root: string, sql: ReturnType<typeof fixture>["sql"]) {
+  const incremental = snapshot(root);
+  fs.rmSync(path.join(root, "index"), { recursive: true, force: true });
+  await sql.saveIndexes();
+  expect(incremental).toEqual(snapshot(root));
+}
+
+const aIndex = "index/s.name/0061/_index.jsonl";
+
+it("A1 splits legacy rows, replaces refs and keeps pages bounded", async () => {
+  const { root, repository } = fixture();
+  for (const slug of ["a", "b", "c"]) await repository.writeFile(`s/${slug}.json`, '{"name":"a","target":"t"}');
+  const settings: StaticQLConfig = { sources: {
+    s: { ...source("s"), index: { "rel.name": {} }, relations: {
+      rel: { type: "hasMany", to: "t", localKey: "target", foreignKey: "slug" },
+    } },
+    t: source("t"),
+  } };
+  fs.mkdirSync(path.join(root, "t"));
+  await repository.writeFile("t/t.json", '{"name":"a"}');
+  const related = defineStaticQL(settings)({ repository });
+  await related.saveIndexes();
+  const file = "index/s.rel.name/0061/_index.jsonl";
+  const lines = (await repository.readFile(file)).split("\n").map((line) => JSON.parse(line));
+  await repository.writeFile(file, JSON.stringify({
+    ...lines[0], ref: { a: {}, ...lines.find((line) => line.ref.b).ref },
+  }));
+  await related.getIndexer().updateIndexesForFiles(["c", "a"].map((slug) => ({ status: "A", source: "s", slug })));
+  const refs: string[] = [];
+  for await (const line of related.getIndexer().readForwardPrefixIndexLines("index/s.rel.name", 1)) {
+    refs.push(...Object.keys(line.ref));
+  }
+  expect(refs).toEqual(["a"]);
+  await expectFull(root, related);
+});
+
+it("A2 orders tied rows by slug regardless of file listing order", async () => {
+  const { repository, sql } = fixture({ sources: {
+    s: { ...source("s"), index: { "rel.name": {} }, relations: {
+      rel: { type: "hasMany", to: "t", localKey: "target", foreignKey: "slug" },
+    } },
+    t: source("t"),
+  } });
+  await repository.writeFile("s/a.json", '{"target":"t"}');
+  await repository.writeFile("s/z.json", '{"target":"t"}');
+  await repository.writeFile("t/t.json", '{"name":"a"}');
+  const listFiles = repository.listFiles.bind(repository);
+  vi.spyOn(repository, "listFiles").mockImplementation((pattern) =>
+    pattern === "s/*.json" ? Promise.resolve(["s/z.json", "s/a.json"]) : listFiles(pattern)
+  );
+  await sql.saveIndexes();
+  const raw = await repository.readFile("index/s.rel.name/0061/_index.jsonl");
+  expect(raw.split("\n").map((line) => Object.keys(JSON.parse(line).ref)[0])).toEqual(["a", "z"]);
+});
+
+it("A2 keeps relation refs byte-identical when target listing order differs", async () => {
+  const { root, repository, sql } = fixture({ sources: {
+    s: { ...source("s"), index: { "rel.name": {} }, relations: {
+      rel: { type: "hasMany", to: "t", localKey: "key", foreignKey: "key" },
+    } },
+    t: source("t"),
+  } });
+  await repository.writeFile("t/a.json", '{"key":"same","name":"a"}');
+  await repository.writeFile("t/z.json", '{"key":"same","name":"z"}');
+  const listFiles = repository.listFiles.bind(repository);
+  vi.spyOn(repository, "listFiles").mockImplementation((pattern) =>
+    pattern === "t/*.json" ? Promise.resolve(["t/z.json", "t/a.json"]) : listFiles(pattern)
+  );
+  await sql.saveIndexes();
+  await repository.writeFile("s/one.json", '{"key":"same"}');
+  await sql.getIndexer().updateIndexesForFiles([{ status: "A", source: "s", slug: "one" }]);
+  await expectFull(root, sql);
+});
+
+it.each(["", "a", "ab"])("A3 preserves other indexes after deleting %j", async (removed) => {
+  const { root, repository, sql } = fixture();
+  for (const [i, name] of ["", "a", "ab"].entries()) await repository.writeFile(`s/${i}.json`, JSON.stringify({ name }));
+  await sql.saveIndexes();
+  const slug = String(["", "a", "ab"].indexOf(removed));
+  await repository.removeFile(`s/${slug}.json`);
+  await sql.getIndexer().updateIndexesForFiles([{ status: "D", source: "s", slug, fields: { name: removed } }]);
+  if (removed === "ab") expect(await repository.exists("index/s.name/0061/0062")).toBe(false);
+  await expectFull(root, sql);
+});
+
+it("A3 keeps object-store prefixes by file existence and removes the empty root dictionary", async () => {
+  const { root, repository, sql } = fixture();
+  const exists = repository.exists.bind(repository);
+  vi.spyOn(repository, "exists").mockImplementation((name) => name.endsWith(".jsonl") ? exists(name) : Promise.resolve(false));
+  const removeDir = vi.spyOn(repository, "removeDir").mockResolvedValue();
+  for (const [slug, name] of [["one", "a"], ["two", "ab"]]) await repository.writeFile(`s/${slug}.json`, JSON.stringify({ name }));
+  const indexer = sql.getIndexer();
+  await indexer.save();
+  for (const [slug, name] of [["one", "a"], ["two", "ab"]]) {
+    await repository.removeFile(`s/${slug}.json`);
+    await indexer.updateIndexesForFiles([{ status: "D", source: "s", slug, fields: { name } }]);
+    await expectFull(root, sql);
+  }
+  expect(removeDir).not.toHaveBeenCalled();
+});
+
+async function splitRepositoryFixture() {
+  const read = fixture();
+  const write = fixture();
+  await read.repository.writeFile("s/one.json", '{"name":"a"}');
+  await read.repository.writeFile("s/two.json", '{"name":"ab"}');
+  await read.sql.saveIndexes();
+  const exists = read.repository.exists.bind(read.repository);
+  vi.spyOn(read.repository, "listFiles").mockResolvedValue([]);
+  vi.spyOn(read.repository, "exists").mockImplementation((file) =>
+    file.endsWith(".jsonl") ? exists(file) : Promise.resolve(true)
+  );
+  const repository = new MultiRepository(read.repository, undefined, write.repository);
+  return {
+    read,
+    write,
+    indexer: defineStaticQL(config)({ repository }).getIndexer(),
+  };
+}
+
+it("A3 preserves local sibling and descendant indexes with stale split-repository reads", async () => {
+  const { read, write, indexer } = await splitRepositoryFixture();
+  for (const [file, raw] of Object.entries(snapshot(read.root))) {
+    await write.repository.writeFile(file, raw);
+  }
+  const descendant = "index/s.name/0061/0062/_index.jsonl";
+  const sibling = "index/local.slug/_index.jsonl";
+  await write.repository.writeFile(sibling, "local index");
+
+  await indexer.updateIndexesForFiles([{ status: "D", source: "s", slug: "one", fields: { name: "a" } }]);
+
+  expect(await write.repository.exists(aIndex)).toBe(false);
+  expect(await write.repository.readFile(descendant)).toBe(await read.repository.readFile(descendant));
+  expect(await write.repository.readFile(sibling)).toBe("local index");
+});
+
+it.each(["ENOENT", "NotFoundError"])("A3 accepts %s when the write-side index is already absent", async (kind) => {
+  const { write, indexer } = await splitRepositoryFixture();
+  if (kind === "NotFoundError") {
+    vi.spyOn(write.repository, "removeFile").mockImplementation(async (file) => {
+      throw new NotFoundError(file);
+    });
+  }
+  const touched = await indexer.updateIndexesForFiles([
+    { status: "D", source: "s", slug: "one", fields: { name: "a" } },
+  ]);
+  expect(touched).toContain(aIndex);
+});
+
+it("A3 propagates other write-side index deletion failures", async () => {
+  const { write, indexer } = await splitRepositoryFixture();
+  const error = Object.assign(new Error("permission denied"), { code: "EACCES" });
+  vi.spyOn(write.repository, "removeFile").mockRejectedValue(error);
+  await expect(indexer.updateIndexesForFiles([
+    { status: "D", source: "s", slug: "one", fields: { name: "a" } },
+  ])).rejects.toBe(error);
+});
+
+it("A4 refreshes source records and tree walks on a reused Indexer", async () => {
+  const { root, repository, sql } = fixture();
+  const indexer = sql.getIndexer();
+  await repository.writeFile("s/one.json", '{"name":"x"}');
+  await indexer.save();
+  await indexer.findIndexLines("s", "name", "x");
+  for (const [oldName, name] of [["x", "y"], ["y", "z"]]) {
+    await repository.writeFile("s/one.json", JSON.stringify({ name }));
+    await indexer.updateIndexesForFiles([{ status: "M", source: "s", slug: "one", oldFields: { name: oldName }, fields: { name } }]);
+  }
+  await expectFull(root, sql);
+});
+
+it("A4 refreshes a cached tree walk at the start of save and update", async () => {
+  const { repository, sql } = fixture();
+  const indexer = sql.getIndexer();
+  const values = async () => {
+    const result: string[] = [];
+    for await (const line of indexer.readForwardPrefixIndexLines("index/s.name")) result.push(line.v);
+    return result;
+  };
+  await repository.writeFile("s/one.json", '{"name":"a"}');
+  await indexer.save();
+  expect(await values()).toEqual(["a"]);
+  await repository.writeFile("s/two.json", '{"name":"b"}');
+  await indexer.save();
+  expect(await values()).toEqual(["a", "b"]);
+  await repository.writeFile("s/three.json", '{"name":"c"}');
+  await sql.saveIndexes();
+  await indexer.updateIndexesForFiles([]);
+  expect(await values()).toEqual(["a", "b", "c"]);
+});
+
+it.each(["direct", "through start", "through middle"])("A5 accepts an absent key at %s", async (stage) => {
+  const { root, repository, sql } = fixture({ sources: {
+    s: { ...source("s"), index: { "rel.name": {} }, relations: {
+      rel: stage === "direct"
+        ? { type: "hasMany", to: "t", localKey: "owner", foreignKey: "slug" }
+        : { type: "hasManyThrough", through: "m", to: "t", sourceLocalKey: "owner",
+            throughForeignKey: "owner", throughLocalKey: "target", targetForeignKey: "slug" },
+    } },
+    m: { ...source("m"), index: { owner: {} } },
+    t: source("t"),
+  } });
+  await repository.writeFile("m/link.json", '{"owner":"key"}');
+  await repository.writeFile("t/target.json", '{"name":"target"}');
+  await sql.saveIndexes();
+  await repository.writeFile("s/one.json", stage === "through middle" ? '{"owner":"key"}' : "{}");
+  await sql.getIndexer().updateIndexesForFiles([{ status: "A", source: "s", slug: "one" }]);
+  await expectFull(root, sql);
+});
+
+it.each([true, false])("A6 removes stale gzip files with gzip enabled=%s", async (gzip) => {
+  const { root, repository } = fixture();
+  await repository.writeFile("s/one.json", '{"name":"a"}');
+  await repository.writeFile("s/two.json", '{"name":"b"}');
+  await repository.writeFile("config.json", JSON.stringify(config));
+  const run = (...flags: string[]) => {
+    const result = spawnSync(process.execPath, ["--import", "tsx", "cli/generate-index.ts", path.join(root, "config.json"), root, ...flags], { encoding: "utf8" });
+    expect(result.status, result.stderr).toBe(0);
+  };
+  run();
+  const orphan = "index/s.name/0064/_index.jsonl.gz";
+  await repository.writeFile(orphan, "stale");
+  await repository.writeFile("s/one.json", '{"name":"c"}');
+  await repository.writeFile("diff.json", JSON.stringify([
+    { status: "M", source: "s", slug: "one", fields: { name: "c" }, oldFields: { name: "a" } },
+  ]));
+  run("--incremental", `--diff-file=${path.join(root, "diff.json")}`, ...(gzip ? [] : ["--no-gzip"]));
+  expect(await repository.exists(orphan)).toBe(!gzip);
+  expect(await repository.exists(aIndex + ".gz")).toBe(false);
+  expect(await repository.exists("index/s.name/0062/_index.jsonl.gz")).toBe(true);
+  expect(await repository.exists("index/s.name/_prefixes.jsonl.gz")).toBe(gzip);
+});
+
+it("A7 uses source-specific custom values and includes ordinary values in refs", async () => {
+  const { repository, sql } = fixture({ sources: {
+    s: { ...source("s"), customIndex: { name: {} } },
+    t: { ...source("t"), customIndex: { name: {} } },
+  } });
+  await repository.writeFile("s/one.json", "{}");
+  await repository.writeFile("t/two.json", '{"name":"real"}');
+  const indexer = sql.getIndexer({ "t.name": () => "custom-t", "s.name": () => "other-s" });
+  await indexer.save();
+  const [s] = await indexer.findExactIndexLines("s", "name", "other-s");
+  const [t] = await indexer.findExactIndexLines("t", "name", "custom-t");
+  expect(s.ref.one.name).toEqual(["006f"]);
+  expect(t.ref.two.name).toEqual(["0072", "0063"]);
+});
+
+it("A7 removes both previous value prefixes when a custom field also exists on the record", async () => {
+  const { root, repository, sql } = fixture({ sources: {
+    s: { ...source("s"), customIndex: { name: {} } },
+  } });
+  const custom = { "s.name": (record: { code?: string }) => record.code };
+  await repository.writeFile("s/one.json", '{"name":"old","code":"custom"}');
+  const indexer = sql.getIndexer(custom);
+  await indexer.save();
+  await repository.writeFile("s/one.json", '{"name":"new","code":"updated"}');
+  await indexer.updateIndexesForFiles([
+    { status: "M", source: "s", slug: "one", oldFields: { name: "custom" }, fields: { name: "updated" } },
+  ]);
+  const incremental = snapshot(root);
+  fs.rmSync(path.join(root, "index"), { recursive: true, force: true });
+  await indexer.save();
+  expect(incremental).toEqual(snapshot(root));
+});
+
+it("A8 stringifies numeric and boolean custom values and skips nulls", async () => {
+  const { repository, sql } = fixture({ sources: {
+    s: { ...source("s"), customIndex: { values: {} } },
+  } });
+  await repository.writeFile("s/one.json", "{}");
+  const indexer = sql.getIndexer({ "s.values": () => [42, false, null, undefined] });
+  await indexer.save();
+  expect((await indexer.findExactIndexLines("s", "values", "42"))[0].ref.one.values).toEqual(["0034", "0066"]);
+  expect(await indexer.findExactIndexLines("s", "values", "false")).toHaveLength(1);
+  expect(await indexer.findExactIndexLines("s", "values", "null")).toEqual([]);
+});
+
+function openStream(raw: string, cancel = vi.fn()) {
+  return new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode(raw)); },
+    cancel,
+  });
+}
+
+it("A9 cancels the first-prefix lookup and a partial index page", async () => {
+  const { repository, sql } = fixture();
+  const prefixCancel = vi.fn();
+  const indexCancel = vi.fn();
+  const root = "index/s.name";
+  vi.spyOn(repository, "exists").mockImplementation(async (file) => file === aIndex);
+  vi.spyOn(repository, "openFileStream").mockImplementation(async (file) => {
+    if (file === root + "/_prefixes.jsonl") return openStream("0061\n", prefixCancel);
+    if (file === aIndex) return openStream('{"v":"a","vs":"one","ref":{"one":{}}}\n'.repeat(2000), indexCancel);
+    throw new NotFoundError(file);
+  });
+  for await (const _ of sql.getIndexer().readForwardPrefixIndexLines(root, 1)) { /* consume page */ }
+  expect(prefixCancel).toHaveBeenCalledOnce();
+  expect(indexCancel).toHaveBeenCalledOnce();
+});
+
+it("A9 cancels list iteration and preserves a JSON error if cancellation fails", async () => {
+  const cancelList = vi.fn();
+  for await (const _ of readListStream(openStream("one\ntwo\n", cancelList).getReader(), new TextDecoder())) break;
+  const cancelJson = vi.fn(() => { throw new Error("cancel failed"); });
+  const invalid = readJsonlStream(openStream("invalid\n", cancelJson).getReader(), new TextDecoder());
+  await expect(invalid.next()).rejects.toBeInstanceOf(SyntaxError);
+  expect(cancelList).toHaveBeenCalledOnce();
+  expect(cancelJson).toHaveBeenCalledOnce();
+});
+
+it("A10 flattens mixed object and array files with the object listed first", async () => {
+  const { repository, sql } = fixture();
+  await repository.writeFile("s/one.json", '{"name":"a"}');
+  await repository.writeFile("s/group.json", '[{"slug":"two","name":"ab"}]');
+  vi.spyOn(repository, "listFiles").mockResolvedValue(["s/one.json", "s/group.json"]);
+  const indexer = sql.getIndexer();
+  await indexer.save();
+  expect(await indexer.findExactIndexLines("s", "name", "ab")).toHaveLength(1);
+});

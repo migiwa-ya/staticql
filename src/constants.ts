@@ -1,6 +1,6 @@
 import { joinPath } from "./utils/path.js";
 import { Relation, ThroughRelation } from "./types.js";
-import { PrefixIndexDepth } from "./utils/typs.js";
+import { PrefixIndexDepth, PrefixIndexLine } from "./utils/typs.js";
 
 /** Default prefix for index directories. */
 export const INDEX_PREFIX = "index";
@@ -79,4 +79,11 @@ export function indexSort<T>(keys: (keyof T)[] = ["v", "vs"] as (keyof T)[]) {
     }
     return 0;
   };
+}
+
+const compareIndexValues = indexSort<PrefixIndexLine>();
+
+export function compareIndexLines(a: PrefixIndexLine, b: PrefixIndexLine): number {
+  return compareIndexValues(a, b) ||
+    compareOrdinal(Object.keys(a.ref)[0], Object.keys(b.ref)[0]);
 }

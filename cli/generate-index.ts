@@ -21,8 +21,9 @@ async function run() {
     await getArgs();
   const staticql: StaticQL = init(config, outputDir, isIncremental);
 
+  let touched: string[] = [];
   if (isIncremental && diffFilePath) {
-    await runIncremental(staticql, diffFilePath);
+    touched = await runIncremental(staticql, diffFilePath);
   } else {
     await runFull(staticql);
   }
@@ -31,6 +32,11 @@ async function run() {
 
   if (gzip) {
     await generateGzipFiles(indexDir);
+  } else if (touched.length) {
+    await removeGzipFiles(
+      touched.map((file) => path.resolve(outputDir, file + ".gz")),
+      indexDir
+    );
   }
 
   if (manifest) {
@@ -143,8 +149,9 @@ async function runIncremental(staticql: StaticQL, diffFilePath: string) {
 
   try {
     logger.info("Running incremental index update...");
-    await staticql.getIndexer().updateIndexesForFiles(diffEntries);
+    const touched = await staticql.getIndexer().updateIndexesForFiles(diffEntries);
     logger.info("Incremental index update completed.");
+    return touched;
   } catch (err) {
     logger.warn("An error occurred during incremental indexing.");
     logger.warn(err);
@@ -169,6 +176,26 @@ async function walkDir(dir: string): Promise<string[]> {
   return files;
 }
 
+async function removeGzipFiles(files: string[], indexDir: string) {
+  const directories = new Set<string>();
+  for (const file of files) {
+    await fsPromises.rm(file, { force: true });
+    for (let dir = path.dirname(file); dir.startsWith(indexDir + path.sep); dir = path.dirname(dir)) {
+      directories.add(dir);
+    }
+  }
+  if (files.length) directories.add(indexDir);
+
+  for (const dir of [...directories].sort((a, b) => b.length - a.length)) {
+    try {
+      await fsPromises.rmdir(dir);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
+    }
+  }
+}
+
 /**
  * Generates .gz files for all index files in the given directory.
  */
@@ -177,8 +204,11 @@ async function generateGzipFiles(indexDir: string) {
 
   logger.info("Generating gzip files...");
   const files = await walkDir(indexDir);
-  const targets = files.filter(
-    (f) => f.endsWith(".jsonl") && !f.endsWith(".gz")
+  const targets = files.filter((file) => file.endsWith(".jsonl"));
+  const originals = new Set(targets);
+  await removeGzipFiles(
+    files.filter((file) => file.endsWith(".jsonl.gz") && !originals.has(file.slice(0, -3))),
+    indexDir
   );
 
   await Promise.all(

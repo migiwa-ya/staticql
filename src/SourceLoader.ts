@@ -7,13 +7,12 @@ import {
   SourceRecord,
 } from "./SourceConfigResolver.js";
 import { InMemoryCacheProvider } from "./cache/InMemoryCacheProvider.js";
-import { CacheProvider } from "./cache/CacheProvider.js";
 
 /**
  * Responsible for loading and validating content from static sources.
  */
 export class SourceLoader<T extends SourceRecord> {
-  private cache: CacheProvider;
+  private cache: InMemoryCacheProvider;
 
   constructor(
     private repository: StorageRepository,
@@ -21,6 +20,10 @@ export class SourceLoader<T extends SourceRecord> {
     private validator: Validator
   ) {
     this.cache = new InMemoryCacheProvider();
+  }
+
+  async clearCache(): Promise<void> {
+    await this.cache.clear();
   }
 
   /**
@@ -38,10 +41,7 @@ export class SourceLoader<T extends SourceRecord> {
       data.push(await this.load(filePath, rsc));
     }
 
-    const flattened =
-      Array.isArray(data) && Array.isArray(data[0]) ? data.flat() : data;
-
-    return flattened;
+    return data.flat();
   }
 
   /**

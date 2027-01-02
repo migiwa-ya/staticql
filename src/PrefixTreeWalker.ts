@@ -231,7 +231,6 @@ export class PrefixTreeWalker implements IIndexReader {
           found = false;
         }
         if (found === false) {
-          await reader.cancel();
           break finder;
         }
       }
@@ -291,7 +290,7 @@ export class PrefixTreeWalker implements IIndexReader {
   private async findFirstIndexPath(dir: string): Promise<string> {
     if (await this.repository.exists(toI(dir))) return toI(dir);
     const prefixIndexPath = toP(dir);
-    let prefix: string;
+    let prefix: string | undefined;
 
     let stream: ReadableStream;
     try {
@@ -300,14 +299,13 @@ export class PrefixTreeWalker implements IIndexReader {
       const reader = stream.getReader();
       const decoder = new TextDecoder();
 
-      const { value, done } = await readListStream(reader, decoder).next();
-      if (done) return toI(dir);
-      prefix = value;
+      for await (prefix of readListStream(reader, decoder)) break;
     } catch (error) {
       if (isNotFoundError(error)) return toI(dir);
       throw error;
     }
 
+    if (prefix === undefined) return toI(dir);
     return this.findFirstIndexPath(joinPath(dir, prefix));
   }
 
