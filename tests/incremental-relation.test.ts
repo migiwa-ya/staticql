@@ -1467,3 +1467,88 @@ describe("Y1 incremental custom and relation indexes", () => {
     expect(await slugsOf(full.staticql, { source: "s", field: "tagOrder", value: "z,a", slugs: ["one"] })).toEqual(["one"]);
   });
 });
+
+it.each(["merge", "joined", "raw"])("matches a full build after a %s custom relation change", async (mode) => {
+  const merge = mode === "merge";
+  const author: Relation = { type: "hasOne", to: "users", localKey: "user", foreignKey: "slug" };
+  const config: StaticQLConfig = { sources: {
+    posts: { type: "json", pattern: "posts/*.json", schema: {}, relations: { author },
+      ...(merge ? { index: { "author.tags": {} } } : { customIndex: { byline: {} } }) },
+    users: { type: "json", pattern: "users/*.json", schema: {},
+      ...(merge ? { customIndex: { tags: {} } } : {}) },
+  } };
+  const key = mode === "raw" ? "raw" : "name";
+  const callbacks: Record<string, (rec: SourceRecord) => unknown> = merge
+    ? { "users.tags": (rec) => rec.aliases }
+    : { "posts.byline": (rec) => rec.author?.[key] };
+  const before = merge ? { tags: ["base"], aliases: ["extra"] } : { [key]: "Alice" };
+  const after = merge ? { tags: ["base", "extra"], aliases: [] } : { [key]: "Bob" };
+  const posts = [{ slug: "p", user: "u" }];
+  const fixture = await createFixture(config, { posts, users: [{ slug: "u", ...before }] }, callbacks);
+  const file = "users/u.json";
+  fs.writeFileSync(path.join(fixture.root, file), JSON.stringify(after));
+  const changes = await extractDiff({
+    baseDir: fixture.root, baseRef: "base", headRef: "head", config, customIndexers: callbacks,
+    diffProvider: {
+      diffLines: async () => [{ status: "M", path: file }],
+      gitShow: async (rev) => JSON.stringify(rev === "base" ? before : after),
+    },
+  });
+  await fixture.staticql.getIndexer(callbacks).updateIndexesForFiles(changes);
+  const full = await createFixture(config, { posts, users: [{ slug: "u", ...after }] }, callbacks);
+  const field = merge ? "author.tags" : "byline";
+  for (const value of merge ? ["base", "extra"] : ["Alice", "Bob"]) {
+    const query = { source: "posts", field, value, slugs: [] };
+    expect(await slugsOf(fixture.staticql, query)).toEqual(await slugsOf(full.staticql, query));
+  }
+  expect(changes).toMatchObject([{ source: "users", slug: "u", status: "M" }]);
+});
+
+it.each([
+  { label: "omitted fields", status: "M", fields: undefined, raw: ["base"], expected: ["alias", "base"], warnings: 1 },
+  { label: "existing A", status: "A", fields: { tags: ["base"] }, raw: ["base"], expected: ["alias", "base"], warnings: 1 },
+  { label: "omitted old field", status: "M", fields: { tags: ["base"] }, raw: ["base"], expected: ["alias", "base"], warnings: 1 },
+  { label: "new raw value", status: "M", fields: undefined, raw: ["new"], expected: ["new"], warnings: 1 },
+  { label: "empty raw values", status: "M", fields: { tags: [] }, raw: [], expected: ["alias", "base"], warnings: 1 },
+  { label: "callback fields", status: "M", fields: { tags: ["computed"] }, raw: ["base"], expected: ["computed"], warnings: 0 },
+] as const)("updates a callback-free custom index with $label", async ({ status, fields, raw, expected, warnings }) => {
+  const config: StaticQLConfig = { sources: {
+    pages: { type: "json", pattern: "pages/*.json", schema: {}, customIndex: { tags: {} } },
+  } };
+  const warn = vi.fn();
+  const { root, staticql } = await createFixture(config, {
+    pages: [{ slug: "a", tags: ["base"], aliases: ["alias"] }],
+  }, { "pages.tags": (rec) => rec.aliases }, warn);
+  fs.writeFileSync(path.join(root, "pages/a.json"), JSON.stringify({ tags: raw }));
+  await staticql.getIndexer().updateIndexesForFiles([{ source: "pages", slug: "a", status, fields }]);
+  const actual: string[] = [];
+  for (const value of ["alias", "base", "computed", "new"]) {
+    if ((await slugsOf(staticql, { source: "pages", field: "tags", value, slugs: [] })).length) actual.push(value);
+  }
+  expect(actual).toEqual(expected);
+  expect(warn).toHaveBeenCalledTimes(warnings);
+  if (warnings) expect(warn).toHaveBeenCalledWith(expect.stringContaining('custom index "pages.tags": no callback'));
+});
+
+it.each(["localKey", "sourceLocalKey"])("joins with the original %s in either order", async (key) => {
+  const owner: Relation = { type: "hasOne", to: "users", localKey: "owner", foreignKey: "slug" };
+  const related: Relation = key === "localKey"
+    ? { type: "hasMany", to: "links", localKey: "owner", foreignKey: "user" }
+    : { type: "hasManyThrough", through: "links", to: "users", sourceLocalKey: "owner",
+        throughForeignKey: "user", throughLocalKey: "target", targetForeignKey: "slug" };
+  const { staticql } = await createFixture({ sources: {
+    posts: source("posts", [], { owner, related }),
+    links: source("links", ["user"]),
+    users: source("users", []),
+  } }, {
+    posts: [{ slug: "p", owner: "alice" }],
+    links: [{ slug: "link", user: "alice", target: "bob" }],
+    users: [{ slug: "alice" }, { slug: "bob" }],
+  });
+  const expected = key === "localKey" ? "link" : "bob";
+  for (const [first, second] of [["owner", "related"], ["related", "owner"]]) {
+    const result = await staticql.from<SourceRecord, string>("posts").join(first).join(second).find("p");
+    expect(result?.owner?.slug).toBe("alice");
+    expect(result?.related.map((row: SourceRecord) => row.slug)).toEqual([expected]);
+  }
+});

@@ -1,8 +1,9 @@
 import { realpath } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 import path from "path";
 import { parseByType } from "../parser/index.js";
 import { DiffEntry, StaticQLConfig, Validator } from "../index.js";
-import { GitDiffProvider, GitHubDiffProvider, DiffProvider } from "./providers/index.js";
+import { GitDiffProvider, GitHubDiffProvider, DiffProvider, DiffLine } from "./providers/index.js";
 import {
   SourceConfigResolver as Resolver,
   ResolvedSourceConfig,
@@ -35,25 +36,49 @@ async function resolveDirectory(directory: string): Promise<string> {
   }
 }
 
-async function resolveGitBaseDirectory(baseDir: string, providerDir: string, cwdBase: string): Promise<string> {
+async function resolveGitBaseDirectory(
+  baseDir: string, providerDir: string, cwdBase: string, diffLines: DiffLine[]
+): Promise<string> {
   const providerBase = path.resolve(providerDir, baseDir);
+  if (providerBase === cwdBase) return cwdBase;
   const cwdBaseIsInside = !isOutside(path.relative(providerDir, cwdBase), path.sep, path.isAbsolute);
+  let preferCwd = false;
   if (cwdBaseIsInside) {
-    if (providerBase === cwdBase) return cwdBase;
     try {
       return await realpath(cwdBase);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     const cwd = await resolveDirectory(process.cwd());
-    if (isOutside(path.relative(providerDir, cwd), path.sep, path.isAbsolute)) return cwdBase;
+    preferCwd = isOutside(path.relative(providerDir, cwd), path.sep, path.isAbsolute);
   }
 
   try {
-    return await realpath(providerBase);
+    const directory = await realpath(providerBase);
+    return preferCwd ? cwdBase : directory;
   } catch (error) {
     const { code } = error as NodeJS.ErrnoException;
     if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+  }
+
+  let cwdBaseMissing = cwdBaseIsInside;
+  if (!cwdBaseIsInside) {
+    try {
+      await realpath(cwdBase);
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+      cwdBaseMissing = true;
+    }
+  }
+  if (cwdBaseMissing) {
+    const containsDiff = (directory: string) => diffLines.some(({ path: file }) => {
+      const relative = path.relative(directory, path.resolve(providerDir, file));
+      return relative !== "" && !isOutside(relative, path.sep, path.isAbsolute);
+    });
+    const inCwd = containsDiff(cwdBase);
+    const inProvider = containsDiff(providerBase);
+    if (inCwd !== inProvider) return inCwd ? cwdBase : providerBase;
   }
 
   return !cwdBaseIsInside && isOutside(path.relative(cwdBase, providerDir), path.sep, path.isAbsolute)
@@ -84,6 +109,8 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
 
   const resolver = new Resolver(config.sources);
   const resolved = resolver.resolveAll();
+  const hasCustomIndexes = Object.values(config.sources)
+    .some((source) => Object.keys(source.customIndex ?? {}).length > 0);
   const results: DiffEntry[] = [];
 
   /* -------- helpers -------- */
@@ -106,8 +133,8 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
   /* -------- git diff -------- */
   const diffLines = await provider.diffLines(baseRef, headRef);
   const githubBase = provider instanceof GitHubDiffProvider
-    ? path.posix.normalize(baseDir.replaceAll("\\", "/")).replace(/\/$/, "")
-    : "";
+    ? path.posix.normalize(baseDir.replaceAll("\\", "/")).replace(/^(?:\.\.(?:\/|$))+/, "").replace(/\/$/, "")
+    : undefined;
   let gitDirectories: [string, string] | undefined;
   if (provider instanceof GitDiffProvider) {
     const normalizedBase = path.normalize(baseDir);
@@ -118,7 +145,7 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
       useProviderBase ? providerDirectory : resolveDirectory(baseDir),
     ]);
     const absoluteBase = diffProvider && !useProviderBase && !path.isAbsolute(baseDir)
-      ? await resolveGitBaseDirectory(baseDir, providerDir, cwdBase)
+      ? await resolveGitBaseDirectory(baseDir, providerDir, cwdBase, diffLines)
       : cwdBase;
     gitDirectories = [providerDir, absoluteBase];
   }
@@ -131,7 +158,7 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
       const relative = path.relative(absoluteBase, path.resolve(providerDir, filePath));
       if (isOutside(relative, path.sep, path.isAbsolute)) continue;
       filePathBase = relative.split(path.sep).join("/");
-    } else if (githubBase && githubBase !== "." && !githubBase.startsWith("..")
+    } else if (githubBase !== undefined
       && !path.isAbsolute(baseDir) && !path.posix.isAbsolute(githubBase)) {
       const relative = path.posix.relative("/" + githubBase, "/" + filePath);
       if (!relative || isOutside(relative, "/", path.posix.isAbsolute)) continue;
@@ -167,7 +194,9 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
       if (stat === "D") baseRecs.forEach((rec) => emit("D", rec, rsc));
       if (stat === "M") {
         const becameEmpty = isMarkdown && headText === "" && baseText !== "";
-        processModified(headRecs, baseRecs, rsc, becameEmpty, headText === "");
+        // The Markdown parser leaves the body outside the parsed fields.
+        const sameBody = !isMarkdown || headText === baseText;
+        processModified(headRecs, baseRecs, rsc, becameEmpty, headText === "", sameBody);
       }
     }
   }
@@ -232,7 +261,8 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
     rsc: ResolvedSourceConfig,
     oldRec?: any,
     becameEmpty = false,
-    emptyHead = false
+    emptyHead = false,
+    sameBody = true
   ) {
     const fields = buildFields(rec, rsc, !emptyHead);
     const oldFields = oldRec ? buildFields(oldRec, rsc) : undefined;
@@ -249,7 +279,9 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
       status === "M" &&
       oldRec &&
       !becameEmpty &&
-      JSON.stringify(fields) === JSON.stringify(oldFields)
+      (hasCustomIndexes
+        ? sameBody && sameArticle(rec, oldRec)
+        : JSON.stringify(fields) === JSON.stringify(oldFields))
     )
       return;
 
@@ -265,12 +297,18 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
     });
   }
 
+  function sameArticle({ slug: _slug, ...article }: Record<string, unknown>,
+    { slug: _oldSlug, ...oldArticle }: Record<string, unknown>) {
+    return isDeepStrictEqual(article, oldArticle);
+  }
+
   function processModified(
     head: any[],
     base: any[],
     rsc: ResolvedSourceConfig,
     becameEmpty: boolean,
-    emptyHead: boolean
+    emptyHead: boolean,
+    sameBody: boolean
   ) {
     const hm = new Map(head.map((r) => [r.slug, r]));
     const bm = new Map(base.map((r) => [r.slug, r]));
@@ -278,6 +316,6 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
     for (const s of hm.keys()) if (!bm.has(s)) emit("A", hm.get(s), rsc, undefined, false, emptyHead);
     for (const s of bm.keys()) if (!hm.has(s)) emit("D", bm.get(s), rsc);
     for (const s of hm.keys())
-      if (bm.has(s)) emit("M", hm.get(s), rsc, bm.get(s), becameEmpty, emptyHead);
+      if (bm.has(s)) emit("M", hm.get(s), rsc, bm.get(s), becameEmpty, emptyHead, sameBody);
   }
 }

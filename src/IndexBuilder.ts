@@ -230,8 +230,8 @@ export class IndexBuilder {
       const records = currentRecords.get(source)!;
       const missing = [...new Set(slugs)].filter((slug) => !records.has(slug));
       if (missing.length) {
-        const loaded = this.sourceLoader.loadBySlugs(source, missing).then((rows) =>
-          new Map(rows.map(({ raw, ...record }) => [record.slug, record as SourceRecord]))
+        const loaded = this.sourceLoader.loadBySlugs(source, missing, false).then((rows) =>
+          new Map(rows.map((record) => [record.slug, record]))
         );
         for (const slug of missing) records.set(slug, loaded.then((rows) => rows.get(slug)));
       }
@@ -630,11 +630,12 @@ export class IndexBuilder {
       };
 
       // A diff without a callback may only contain the raw field values.
-      const isRawCustomDiff = (diff: DiffEntry | undefined, field: string, article?: SourceRecord) => {
-        if (!article || diff?.status !== "M" || !Object.hasOwn(diff.oldFields ?? {}, field)) return false;
-        const items = uniqueValues([diff.fields?.[field]]);
+      const hasComputedCustomField = (diff: DiffEntry | undefined, field: string, article?: SourceRecord) => {
+        if (!Object.hasOwn(diff?.fields ?? {}, field)) return false;
+        if (!article) return true;
+        const items = uniqueValues([diff?.fields?.[field]]);
         const articleValues = uniqueValues([resolveField(article, field)]);
-        return items.length === articleValues.length && items.every((value) => articleValues.includes(value));
+        return items.length !== articleValues.length || items.some((value) => !articleValues.includes(value));
       };
 
       // Read preserved custom rows before deleting the previous index entries.
@@ -644,7 +645,7 @@ export class IndexBuilder {
         const diff = diffMap.get(source)?.get(slug);
         const article = addedRecords.get(source)?.get(slug);
         for (const field of missingCustomFields) {
-          if (!Object.hasOwn(diff?.fields ?? {}, field) || isRawCustomDiff(diff, field, article)) {
+          if (!hasComputedCustomField(diff, field, article)) {
             await previousFieldRows(rsc, slug, field);
           }
         }
@@ -687,30 +688,34 @@ export class IndexBuilder {
             const article = direct ? addedRecords.get(source)?.get(slug) : undefined;
             for (const field of missingCustomFields) {
               values.delete(field);
-              let oldValues: Set<string> | undefined;
-              if (direct && diff?.fields && Object.hasOwn(diff.fields, field)) {
-                const items = uniqueValues([diff.fields[field]]);
+              if (direct && hasComputedCustomField(diff, field, article)) {
+                const items = uniqueValues([diff?.fields?.[field]]);
                 if (items.length) values.set(field, new Set(items.map((value) => ({ value, refSlug: slug }))));
-                if (!isRawCustomDiff(diff, field, article)) continue;
-                oldValues = new Set(uniqueValues([diff.oldFields?.[field]]));
-              } else {
-                const articleValues = article ? uniqueValues([resolveField(article, field)]) : [];
-                if (articleValues.length) {
-                  values.set(field, new Set(articleValues.map((value) => ({ value, refSlug: slug }))));
-                  continue;
-                }
-                if (direct) warnMissingCustomField(field);
+                continue;
               }
 
-              for (const { path, prefix, rows } of await previousFieldRows(rsc, slug, field)) {
-                const kept = oldValues ? rows.filter((row) => !oldValues.has(row.v)) : rows;
-                if (oldValues && !kept.length) continue;
+              const articleValues = new Set(article ? uniqueValues([resolveField(article, field)]) : []);
+              if (articleValues.size) {
+                values.set(field, new Set([...articleValues].map((value) => ({ value, refSlug: slug }))));
+              }
+              const previous = await previousFieldRows(rsc, slug, field);
+              const hasOldValues = direct && diff?.status === "M" &&
+                Object.hasOwn(diff.fields ?? {}, field) && Object.hasOwn(diff.oldFields ?? {}, field);
+              const oldValues = hasOldValues ? new Set(uniqueValues([diff?.oldFields?.[field]])) : articleValues;
+              const previousValues = new Set(previous.flatMap(({ rows }) => rows.map((row) => row.v)));
+              if (direct && [...previousValues].some((value) => !oldValues.has(value))) {
+                warnMissingCustomField(field);
+              }
+              if (!hasOldValues && [...articleValues].some((value) => !previousValues.has(value))) continue;
+
+              for (const { path, prefix, rows } of previous) {
+                const kept = rows.filter((row) => !oldValues.has(row.v));
+                if (!kept.length) continue;
                 if (!preservedPrefixes.has(slug)) preservedPrefixes.set(slug, new Map());
                 const saved = preservedPrefixes.get(slug)!;
                 if (!saved.has(field)) saved.set(field, new Set());
                 saved.get(field)!.add(prefix);
                 preservedRows.push({ path, slug, rows: kept });
-                if (oldValues) warnMissingCustomField(field);
               }
             }
           }

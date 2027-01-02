@@ -3,7 +3,7 @@ import { StorageRepository } from "./StorageRepository.js";
 import { SourceConfigResolver } from "../SourceConfigResolver.js";
 
 function isIndexPath(path: string): boolean {
-  return path.startsWith(INDEX_PREFIX + "/") && path.endsWith(".jsonl");
+  return path.startsWith(INDEX_PREFIX + "/") && (path.endsWith(".jsonl") || path.endsWith(".jsonl.gz"));
 }
 
 /**

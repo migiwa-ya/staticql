@@ -361,19 +361,20 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
    * Applies configured joins (relations) to the result set.
    */
   private async applyJoins(result: T[], rsc: RSC): Promise<T[]> {
+    const original = result;
     for (const key of this.joins) {
       const rel = rsc.relations?.[key];
       if (!rel) throw new Error(`Unknown relation: ${key}`);
 
       if (rel.type === "hasOneThrough" || rel.type === "hasManyThrough") {
-        result = await this.applyThroughRelation(result, key, rel);
+        result = await this.applyThroughRelation(result, original, key, rel);
       } else if (
         rel.type === "hasOne" ||
         rel.type === "hasMany" ||
         rel.type === "belongsTo" ||
         rel.type === "belongsToMany"
       ) {
-        result = await this.applyDirectRelation(result, key, rel);
+        result = await this.applyDirectRelation(result, original, key, rel);
       }
     }
 
@@ -385,6 +386,7 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
    */
   private async applyDirectRelation(
     result: T[],
+    original: T[],
     key: string,
     rel: DirectRelation
   ): Promise<T[]> {
@@ -393,7 +395,7 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
       { localKey: string; foreignKey: string; type?: string }
     >;
 
-    const allLocalVals = result.flatMap((row) =>
+    const allLocalVals = original.flatMap((row) =>
       resolveField(row, directRel.localKey)
     );
     const uniqueIndexes =
@@ -412,20 +414,20 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
     ));
     const foreignData = await this.loader.loadBySlugs(directRel.to, uniqueSlugs);
 
-    return result.map((row) => {
+    return result.map((row, index) => {
       if (
         directRel.type === "belongsTo" ||
         directRel.type === "belongsToMany"
       ) {
         // Inverse lookup: match localKey values to foreignKey values
-        const localVals = resolveField(row, directRel.localKey);
+        const localVals = resolveField(original[index], directRel.localKey);
         const related = foreignData.filter((targetRow) => {
           const foreignVals = resolveField(targetRow, directRel.foreignKey);
           return localVals.some((val) => foreignVals.includes(val));
         });
         return { ...row, [key]: related };
       } else {
-        const relValue = resolveDirectRelation(row, directRel, foreignData);
+        const relValue = resolveDirectRelation(original[index], directRel, foreignData);
         return {
           ...row,
           [key]:
@@ -440,10 +442,11 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
    */
   private async applyThroughRelation(
     result: T[],
+    original: T[],
     key: string,
     rel: ThroughRelation
   ): Promise<T[]> {
-    const sourceSlugs = result.flatMap((row) =>
+    const sourceSlugs = original.flatMap((row) =>
       resolveField(row, rel.sourceLocalKey)
     );
 
@@ -483,9 +486,9 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
       this.sortRelationIndexes(uniqueTargetIndexes).map((index) => Object.keys(index.ref)).flat()
     );
 
-    return result.map((row) => {
+    return result.map((row, index) => {
       const relValue = resolveThroughRelation(
-        row,
+        original[index],
         rel,
         throughData,
         targetData

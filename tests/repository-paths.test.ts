@@ -1,3 +1,6 @@
+import { gzipSync } from "node:zlib";
+import { FetchRepository } from "../src/repository/FetchRepository.js";
+import { ScriptRepository } from "../src/repository/ScriptRepository.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -434,4 +437,69 @@ it("isolates cached named reads and shares aliases of the same storage", async (
   await expect(scoped("b").readFile(file)).resolves.toBe("default/" + file);
   await expect(scoped("alias").readFile(file)).resolves.toBe("dedicated/" + file);
   expect(read).toHaveBeenCalledTimes(1);
+});
+
+it.each(["fetch", "script"])("lists matching patterns by source through MultiRepository and cached %s views", async (kind) => {
+  const files = new Map([
+    ["index/en.slug/_index.jsonl", JSON.stringify({ v: "english", ref: { english: {} } })],
+    ["index/ja.slug/_index.jsonl", JSON.stringify({ v: "japanese", ref: { japanese: {} } })],
+    ["index/en.slug/_prefixes.jsonl", ""],
+    ["index/ja.slug/_prefixes.jsonl", ""],
+  ]);
+  const script = new ScriptRepository("file:///mock/");
+  for (const [path, data] of files) script.register(path, data);
+  const remote = kind === "fetch" ? new FetchRepository("/") : script;
+  const cached = new CachedRepository(remote, new InMemoryCacheProvider());
+  const multi = new MultiRepository(new R2Repository(bucketWithKeys(["p/local.json"])), { en: cached, ja: cached });
+  const pattern = "p/*.json";
+  const source = { type: "json", pattern, schema: {} };
+  const en = multi.forSource("en");
+  const ja = multi.forSource("ja");
+  multi.setResolver(new Resolver({ en: source, ja: source }));
+  vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+    new Response(files.get(url.slice(1)), { status: files.has(url.slice(1)) ? 200 : 404 })));
+  try {
+    await expect(en.listFiles(pattern)).resolves.toEqual(["p/english.json"]);
+    await expect(ja.listFiles(pattern)).resolves.toEqual(["p/japanese.json"]);
+    await expect(ja.listFiles(pattern)).resolves.toEqual(["p/japanese.json"]);
+    await expect(remote.listFiles(pattern)).resolves.toEqual(["p/english.json"]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("removes stale gzip indexes even when a source matches every path", async () => {
+  const root = await mkdtemp(join(tmpdir(), "staticql-multi-gzip-"));
+  try {
+    const repository = new FsRepository(root);
+    const sql = defineStaticQL({ sources: {
+      notes: { type: "markdown", pattern: "*", schema: {} },
+      pages: { type: "json", pattern: "p/*.json", schema: {}, index: { title: {} } },
+    } })({ defaultRepository: repository, sourceRepositories: {
+      notes: new R2Repository(bucketWithKeys(["note"])),
+    } });
+    await repository.writeFile("p/a.json", '{"title":"cat"}');
+    await sql.saveIndexes();
+    const index = "index/pages.title/0063/_index.jsonl";
+    await repository.writeFile(index + ".gz", gzipSync(await repository.readFile(index)));
+    await repository.writeFile("p/a.json", '{"title":"car"}');
+    await sql.getIndexer().updateIndexesForFiles([
+      { source: "pages", slug: "a", status: "M", fields: { title: "car" }, oldFields: { title: "cat" } },
+    ]);
+    await expect(repository.exists(index + ".gz")).resolves.toBe(false);
+    expect(await repository.readFile(index)).toContain('"v":"car"');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each(["", "site"])("lists R2 paths with an extension exactly under %j", async (prefix) => {
+  const key = (path: string) => prefix ? prefix + "/" + path : path;
+  const bucket = bucketWithKeys(["p/home.mdx", "p/home.md/sub", "p/host", "p/hosts"].map(key));
+  const repository = new R2Repository(bucket, prefix);
+  await expect(repository.listFiles("p/home.md")).resolves.toEqual(["p/home.md/sub"]);
+  await repository.removeFile("p/home.md/sub");
+  await expect(repository.listFiles("p/home.md")).resolves.toEqual([]);
+  await expect(repository.listFiles("p/ho")).resolves.toEqual(["p/home.mdx", "p/host", "p/hosts"]);
+  await expect(repository.listFiles("p/host")).resolves.toEqual(["p/host"]);
 });

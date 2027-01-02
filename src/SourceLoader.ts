@@ -88,7 +88,7 @@ export class SourceLoader<T extends SourceRecord> {
    * @returns The matching validated record.
    * @throws If the source or slug is not found or fails validation.
    */
-  async loadBySlug(sourceName: string, slug: string): Promise<T> {
+  async loadBySlug(sourceName: string, slug: string, includeFileRaw = true): Promise<T> {
     const rsc = this.resolver.resolveOne(sourceName);
     if (!rsc) throw new Error(`Unknown source: ${sourceName}`);
 
@@ -109,14 +109,10 @@ export class SourceLoader<T extends SourceRecord> {
         if (!found)
           throw new Error(`Slug '${slug}' not found in file: ${filePath}`);
         this.validator.validate(found, rsc.schema, rsc.name);
-        if (typeof found.slug === "number") return { ...found, slug, raw } as T;
-        found.raw = raw;
-        return found as T;
+        return { ...found, slug, ...(includeFileRaw ? { raw } : {}) } as T;
       } else {
         this.validator.validate(parsed, rsc.schema, rsc.name);
-        if (typeof parsed.slug === "number") return { ...parsed, slug: String(parsed.slug), raw };
-        parsed.raw = raw;
-        return parsed as T;
+        return { ...parsed, ...(includeFileRaw ? { raw } : {}) };
       }
     } catch (err) {
       throw new Error(`Failed to loadBySlug: ${filePath} — ${err}`);
@@ -130,10 +126,10 @@ export class SourceLoader<T extends SourceRecord> {
    * @param slugs - Array of slug identifiers.
    * @returns An array of matched and validated records.
    */
-  async loadBySlugs(sourceName: string, slugs: string[]): Promise<T[]> {
+  async loadBySlugs(sourceName: string, slugs: string[], includeFileRaw = true): Promise<T[]> {
     const unique = [...new Set(slugs)];
 
-    return Promise.all(unique.map((slug) => this.loadBySlug(sourceName, slug)));
+    return Promise.all(unique.map((slug) => this.loadBySlug(sourceName, slug, includeFileRaw)));
   }
 
   /**

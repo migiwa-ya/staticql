@@ -134,7 +134,7 @@ test.each([
   [".", ["site--a", "other--a", "site2--a"]],
   ["", ["site--a", "other--a", "site2--a"]],
   ["/site", ["site--a", "other--a", "site2--a"]],
-  ["../site", ["site--a", "other--a", "site2--a"]],
+  ["../site", ["a"]],
 ])("scopes GitHub repository paths for baseDir %j", async (baseDir, slugs) => {
   const fetch = vi.fn(async (url: string) => url.includes("/compare/")
     ? Response.json({ files: ["site/a.md", "other/a.md", "site2/a.md"].map((filename) => ({
@@ -685,6 +685,69 @@ test.each([
       { status: "M", slug: "a", fields: { category: [] }, oldFields: { category: "Shared" } },
     ]);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("emits a body-only Markdown edit when another source has a custom index", async () => {
+  const file = "p/a.md";
+  const before = "---\ntitle: Same\n---\nBefore";
+  const after = "---\ntitle: Same\n---\nAfter";
+  const pages = { type: "markdown", pattern: "p/*.md", schema: {}, index: { title: {} } };
+  const options = {
+    baseRef: "base", headRef: "head", baseDir: ".",
+    diffProvider: new InMemoryDiffProvider([{ status: "M", path: file }],
+      new Map([[`base:${file}`, before], [`head:${file}`, after]])),
+  };
+  await expect(extractDiff({ ...options, config: { sources: { pages } } })).resolves.toEqual([]);
+  await expect(extractDiff({ ...options, config: { sources: { pages,
+    other: { type: "json", pattern: "other/*.json", schema: {}, customIndex: { title: {} } },
+  } } })).resolves.toEqual([{
+    status: "M", source: "pages", slug: "a",
+    fields: { title: ["Same"], slug: "a" }, oldFields: { title: ["Same"], slug: "a" },
+  }]);
+});
+
+test.each(["../site", "../../site", "..site", ".."])(
+  "uses the GitHub repository root to resolve %s across renames",
+  async (baseDir) => {
+    const dir = baseDir === "..site" ? "..site" : "site";
+    const fetch = vi.fn(async (url: string) => url.includes("/compare/")
+      ? Response.json({ files: [
+        { status: "renamed", previous_filename: `${dir}/old.md`, filename: "other/new.md" },
+        { status: "renamed", previous_filename: "else/old.md", filename: `${dir}/new.md` },
+      ] })
+      : new Response(markdown("ignored", "Title")));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      const changes = await extractDiff({
+        baseRef: "base", headRef: "head", baseDir,
+        diffProvider: new GitHubDiffProvider({ repo: "org/repo" }),
+        config: { sources: { pages: { type: "markdown", pattern: "*.md", schema: {} } } },
+      });
+      expect(changes.map(({ status, slug }) => [status, slug])).toEqual(baseDir === ".."
+        ? [["D", "site--old"], ["A", "other--new"], ["D", "else--old"], ["A", "site--new"]]
+        : [["D", "old"], ["A", "new"]]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }
+);
+
+test("uses the provider-relative directory after its last file is deleted", async () => {
+  const root = await mkdtemp(join(tmpdir(), "staticql-git-deleted-dir-"));
+  await mkdir(join(root, "scripts"));
+  const diffProvider = new GitDiffProvider(root);
+  vi.spyOn(diffProvider, "diffLines").mockResolvedValue([{ status: "D", path: "site/g/a.md" }]);
+  vi.spyOn(diffProvider, "gitShow").mockResolvedValue(markdown("ignored", "Title"));
+  const cwd = vi.spyOn(process, "cwd").mockReturnValue(join(root, "scripts"));
+  try {
+    await expect(extractDiff({
+      baseRef: "base", headRef: "head", baseDir: "site", diffProvider,
+      config: { sources: { pages: { type: "markdown", pattern: "g/*.md", schema: {}, index: { title: {} } } } },
+    })).resolves.toEqual([entry("D", "a", "Title")]);
+  } finally {
+    cwd.mockRestore();
     await rm(root, { recursive: true, force: true });
   }
 });

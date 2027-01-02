@@ -58,7 +58,8 @@ export class R2Repository implements StorageRepository {
     if (wildcard !== -1) {
       return paths.filter((path) => Resolver.sourceFilePatternTest(prefix, path)).sort();
     }
-    if (!prefix || !paths.includes(prefix)) return paths.sort();
+    const hasExtension = /[^/]+\.[^/.]+$/.test(prefix);
+    if (!prefix || (!hasExtension && !paths.includes(prefix))) return paths.sort();
     const directory = prefix.endsWith("/") ? prefix : prefix + "/";
     return paths.filter((path) => path === prefix || path.startsWith(directory)).sort();
   }

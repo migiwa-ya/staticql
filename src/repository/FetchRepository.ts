@@ -15,6 +15,7 @@ import { isNotFoundError, NotFoundError } from "./errors.js";
 export class FetchRepository implements StorageRepository {
   baseUrl: string;
   resolver?: Resolver;
+  private readonly sourceViews = new Map<string, StorageRepository>();
   private preferGzip: boolean;
 
   /**
@@ -79,6 +80,25 @@ export class FetchRepository implements StorageRepository {
     return true;
   }
 
+  forSource(sourceName: string): StorageRepository {
+    let view = this.sourceViews.get(sourceName);
+    if (!view) {
+      view = {
+        forSource: this.forSource.bind(this),
+        listFiles: (pattern) => this.listSourceFiles(pattern, sourceName),
+        readFile: this.readFile.bind(this),
+        openFileStream: this.openFileStream.bind(this),
+        exists: this.exists.bind(this),
+        writeFile: this.writeFile.bind(this),
+        removeFile: this.removeFile.bind(this),
+        removeDir: this.removeDir.bind(this),
+        setResolver: this.setResolver.bind(this),
+      };
+      this.sourceViews.set(sourceName, view);
+    }
+    return view;
+  }
+
   /**
    * Retrieves a list of file paths matching a pattern.
    *
@@ -91,8 +111,13 @@ export class FetchRepository implements StorageRepository {
    * @returns List of matching file paths (relative to base).
    */
   async listFiles(pattern: string): Promise<string[]> {
+    return this.listSourceFiles(pattern);
+  }
+
+  private async listSourceFiles(pattern: string, sourceName?: string): Promise<string[]> {
     const allRSCs = this.resolver?.resolveAll() ?? [];
-    const rsc = allRSCs.find((r) => pattern === r.pattern)
+    const rsc = allRSCs.find((r) => r.name === sourceName && pattern === r.pattern)
+      ?? allRSCs.find((r) => pattern === r.pattern)
       ?? allRSCs.find((r) => pattern.startsWith(r.pattern));
     if (!rsc) return [];
 

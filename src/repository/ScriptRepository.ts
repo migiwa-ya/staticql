@@ -37,6 +37,7 @@ export class ScriptRepository implements StorageRepository {
   private readonly baseUrl: string;
   private readonly absence: ScriptAbsencePolicy;
   private resolver?: SourceConfigResolver;
+  private readonly sourceViews = new Map<string, StorageRepository>();
   private readonly contents = new Map<string, string>();
   private readonly registered = new Set<string>();
   private readonly pending = new Map<string, Promise<string>>();
@@ -108,9 +109,33 @@ export class ScriptRepository implements StorageRepository {
     }
   }
 
+  forSource(sourceName: string): StorageRepository {
+    let view = this.sourceViews.get(sourceName);
+    if (!view) {
+      view = {
+        forSource: this.forSource.bind(this),
+        listFiles: (pattern) => this.listSourceFiles(pattern, sourceName),
+        readFile: this.readFile.bind(this),
+        openFileStream: this.openFileStream.bind(this),
+        exists: this.exists.bind(this),
+        writeFile: this.writeFile.bind(this),
+        removeFile: this.removeFile.bind(this),
+        removeDir: this.removeDir.bind(this),
+        setResolver: this.setResolver.bind(this),
+      };
+      this.sourceViews.set(sourceName, view);
+    }
+    return view;
+  }
+
   async listFiles(pattern: string): Promise<string[]> {
+    return this.listSourceFiles(pattern);
+  }
+
+  private async listSourceFiles(pattern: string, sourceName?: string): Promise<string[]> {
     const sources = this.resolver?.resolveAll() ?? [];
-    const source = sources.find((entry) => pattern === entry.pattern)
+    const source = sources.find((entry) => entry.name === sourceName && pattern === entry.pattern)
+      ?? sources.find((entry) => pattern === entry.pattern)
       ?? sources.find((entry) => pattern.startsWith(entry.pattern));
     if (!source) return [];
 
