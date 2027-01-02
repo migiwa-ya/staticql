@@ -160,13 +160,6 @@ const noName = { rows: [], queries: { Old: [] } };
 const nested = { ...byCode, foreignKey: "meta.code" };
 const nestedFiles = { "p/a.json": { parent: "x" }, "t/a.json": { meta: { code: "x" }, name: "Old" } };
 const nestedEdit = { "t/a.json": { meta: { code: "x" }, name: "New" } };
-const unrelatedTarget = {
-  callback: "Keep", targetIndex: { note: {} },
-  before: { ...alias, "t/a.json": { name: "Keep" }, "t/b.json": { name: "Key", note: "1" } },
-  edits: { "t/b.json": { name: "Key", note: "2" } },
-  rows: [["Keep", "a", "a"], ["Key", "b", "a"]],
-  queries: { Keep: ["a"], Key: ["a"] },
-};
 const missingTargetSlug = {
   before: { "p/a.json": { parent: "x" }, "t/a.json": { code: "x", name: "Old" } },
   targetIndex: { code: {} }, missingTargetSlug: true,
@@ -207,22 +200,6 @@ const relationCases: RelationCase[] = [
   { name: "alias-same", callback: "Old", extractArticleCallback: true,
     edits: { "p/a.json": { parent: "b", title: "A" } },
     rows: [["Old", "a", "a"], ["Old", "b", "a"]], queries: { Old: ["a"] } },
-  ...(["belongsTo", "belongsToMany", "hasOne", "hasMany"] as const).map((type) => ({
-    name: `${type}-key`, ...unrelatedTarget, relation: { ...bySlug, type },
-  })),
-  ...(["hasOneThrough", "hasManyThrough"] as const).map((type) => ({
-    name: `${type}-key`, ...unrelatedTarget, relation: { ...through, type, targetForeignKey: "slug" },
-    before: { ...unrelatedTarget.before, ...aliasLink },
-  })),
-  { name: "multi-article", ...unrelatedTarget, warns: true,
-    before: { ...unrelatedTarget.before, "p/a.json": { parent: ["b", "c"] } },
-    edits: { ...unrelatedTarget.edits, "p/a.json": { parent: ["c", "b", "b"], title: "Edited" } } },
-  { name: "multi-article with sparse old fields", ...unrelatedTarget, warns: true,
-    edits: { ...unrelatedTarget.edits, "p/a.json": { parent: "b", title: "Edited" } },
-    manual: [
-      { source: "t", slug: "b", status: "M", oldFields: { name: ["Key"] } },
-      { source: "p", slug: "a", status: "M", oldFields: { title: [] } },
-    ] },
   { name: "DA-target", ...newName,
     before: { "p/a.json": { parent: "a" }, "t/a.json": { name: "Old" } },
     edits: { "t/a.json": { name: "New" } },

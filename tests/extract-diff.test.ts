@@ -437,10 +437,16 @@ test("treats empty JSON files as absent", async () => {
   await expect(diff("D", "p/a.json", "p/*.json", "json", undefined, "")).resolves.toEqual([]);
 });
 
-test("treats an empty YAML base as absent", async () => {
+test("treats an empty YAML base as absent for modifications", async () => {
   await expect(diff("M", "p/a.yaml", "p/*.yaml", "yaml", "title: Title", ""))
     .resolves.toEqual([entry("A", "a", "Title")]);
-  await expect(diff("D", "p/a.yaml", "p/*.yaml", "yaml", undefined, "")).resolves.toEqual([]);
+});
+
+test.each(["A", "D"] as const)("emits %s for a zero-byte YAML file", async (status) => {
+  await expect(diff(status, "p/a.yaml", "p/*.yaml", "yaml",
+    status === "A" ? "" : undefined, status === "D" ? "" : undefined)).resolves.toEqual([
+    { status, source: "pages", slug: "a", fields: { slug: "a", title: [] } },
+  ]);
 });
 
 test("emits empty Markdown additions and deletions with just the slug", async () => {
@@ -689,7 +695,7 @@ test.each([
   }
 });
 
-test("emits a body-only Markdown edit when another source has a custom index", async () => {
+test("ignores a body-only Markdown edit when only an unrelated source has a custom index", async () => {
   const file = "p/a.md";
   const before = "---\ntitle: Same\n---\nBefore";
   const after = "---\ntitle: Same\n---\nAfter";
@@ -702,10 +708,7 @@ test("emits a body-only Markdown edit when another source has a custom index", a
   await expect(extractDiff({ ...options, config: { sources: { pages } } })).resolves.toEqual([]);
   await expect(extractDiff({ ...options, config: { sources: { pages,
     other: { type: "json", pattern: "other/*.json", schema: {}, customIndex: { title: {} } },
-  } } })).resolves.toEqual([{
-    status: "M", source: "pages", slug: "a",
-    fields: { title: ["Same"], slug: "a" }, oldFields: { title: ["Same"], slug: "a" },
-  }]);
+  } } })).resolves.toEqual([]);
 });
 
 test.each(["../site", "../../site", "..site", ".."])(
@@ -748,6 +751,48 @@ test("uses the provider-relative directory after its last file is deleted", asyn
     })).resolves.toEqual([entry("D", "a", "Title")]);
   } finally {
     cwd.mockRestore();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  ["JSON article", "json", false],
+  ["YAML article", "yaml", false],
+  ["JSON relation target", "json", true],
+] as const)("updates order-sensitive custom values after reordering keys in a %s", async (_label, type, related) => {
+  const config: StaticQLConfig = { sources: {
+    p: {
+      type, pattern: `p/*.${type}`, schema: { type: "object" }, customIndex: { first: {} },
+      ...(related ? { relations: { g: { type: "hasOne", to: "t", localKey: "parent", foreignKey: "slug" } } } : {}),
+    },
+    ...(related ? { t: { type, pattern: `t/*.${type}`, schema: { type: "object" } } } : {}),
+  } };
+  const file = `${related ? "t" : "p"}/a.${type}`;
+  const before = type === "json" ? '{"names":{"en":"Old","ja":"New"}}' : "names:\n  en: Old\n  ja: New\n";
+  const after = type === "json" ? '{"names":{"ja":"New","en":"Old"}}' : "names:\n  ja: New\n  en: Old\n";
+  const customIndexers = {
+    "p.first": (row: SourceRecord) => Object.values((related ? row.g?.names : row.names) ?? {})[0],
+  };
+  const root = await mkdtemp(join(tmpdir(), "staticql-key-order-"));
+  try {
+    const repository = new FsRepository(root);
+    if (related) await repository.writeFile(`p/a.${type}`, '{"parent":"a"}');
+    await repository.writeFile(file, before);
+    const sql = defineStaticQL(config)({ repository });
+    await sql.saveIndexes(customIndexers);
+    await repository.writeFile(file, after);
+    const changes = await extractDiff({
+      config, customIndexers, baseDir: ".", baseRef: "base", headRef: "head",
+      diffProvider: new InMemoryDiffProvider([{ status: "M", path: file }],
+        new Map([[`base:${file}`, before], [`head:${file}`, after]])),
+    });
+    expect(changes.map(({ status, source }) => [status, source])).toEqual([["M", related ? "t" : "p"]]);
+    await sql.getIndexer(customIndexers).updateIndexesForFiles(JSON.parse(JSON.stringify(changes)));
+    for (const [term, hits] of [["Old", []], ["New", ["a"]]] as const) {
+      const { data } = await sql.from<SourceRecord, "first">("p").where("first", "eq", term).exec();
+      expect(data.map(({ slug }) => slug)).toEqual(hits);
+    }
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

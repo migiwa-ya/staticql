@@ -161,7 +161,7 @@ export class SourceLoader<T extends SourceRecord> {
         return { ...parsed, ...(includeFileRaw ? { raw } : {}) };
       }
     } catch (err) {
-      throw new Error(`Failed to loadBySlug: ${filePath} — ${err}`);
+      throw new Error(`Failed to loadBySlug: ${filePath} — ${err}`, { cause: err });
     }
   }
 

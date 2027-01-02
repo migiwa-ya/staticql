@@ -33,10 +33,10 @@ export async function writeJson(repo: FsRepository, files: Record<string, unknow
   await Promise.all(Object.entries(files).map(([path, value]) => repo.writeFile(path, JSON.stringify(value))));
 }
 
-export async function indexFiles(repo: FsRepository): Promise<Record<string, string>> {
-  if (!await repo.exists("index")) return {};
+export async function indexFiles(repo: FsRepository, directory = "index"): Promise<Record<string, string>> {
+  if (!await repo.exists(directory)) return {};
   return Object.fromEntries(await Promise.all(
-    (await repo.listFiles("index")).map(async (path) => [path, await repo.readFile(path)])
+    (await repo.listFiles(directory)).map(async (path) => [path, await repo.readFile(path)])
   ));
 }
 
@@ -63,7 +63,7 @@ export function fileDiff<T>(
 }
 
 export async function indexRows(repo: FsRepository, sourceField: string) {
-  const files = await indexFiles(repo);
+  const files = await indexFiles(repo, `index/${sourceField}`);
   return Object.entries(files).flatMap(([path, content]) =>
     path.startsWith(`index/${sourceField}/`) && path.endsWith("/_index.jsonl")
       ? content.split("\n").filter(Boolean).flatMap((line) => {

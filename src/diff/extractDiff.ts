@@ -1,5 +1,4 @@
 import { realpath } from "node:fs/promises";
-import { isDeepStrictEqual } from "node:util";
 import path from "path";
 import { parseByType } from "../parser/index.js";
 import { DiffEntry, StaticQLConfig, Validator } from "../index.js";
@@ -109,8 +108,17 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
 
   const resolver = new Resolver(config.sources);
   const resolved = resolver.resolveAll();
-  const hasCustomIndexes = Object.values(config.sources)
-    .some((source) => Object.keys(source.customIndex ?? {}).length > 0);
+  const compareArticles = new Set<string>();
+  for (const rsc of resolved) {
+    const fields = Object.keys(config.sources[rsc.name].customIndex ?? {});
+    if (!fields.length) continue;
+    compareArticles.add(rsc.name);
+    if (!fields.some((field) => customIndexers[`${rsc.name}.${field}`])) continue;
+    for (const relation of Object.values(rsc.relations ?? {})) {
+      compareArticles.add(relation.to);
+      if (isThroughRelation(relation)) compareArticles.add(relation.through);
+    }
+  }
   const results: DiffEntry[] = [];
 
   /* -------- helpers -------- */
@@ -185,13 +193,12 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
         continue;
       }
       if (stat === "M" && baseText === "" && headText === "") continue;
-      // Preserve the existing handling of modified YAML files that become empty.
-      const keepEmptyHead = stat === "M" && (isMarkdown || rsc.type === "yaml");
-      const headRecs = await parse(headText, rsc.type, slug, keepEmptyHead);
-      const baseRecs = await parse(baseText, rsc.type, slug);
+      const isYaml = rsc.type === "yaml";
+      const headRecs = await parse(headText, rsc.type, slug, isYaml || (stat === "M" && isMarkdown));
+      const baseRecs = await parse(baseText, rsc.type, slug, isYaml && stat === "D");
 
-      if (stat === "A") headRecs.forEach((rec) => emit("A", rec, rsc));
-      if (stat === "D") baseRecs.forEach((rec) => emit("D", rec, rsc));
+      if (stat === "A") headRecs.forEach((rec) => emit("A", rec, rsc, undefined, false, headText === ""));
+      if (stat === "D") baseRecs.forEach((rec) => emit("D", rec, rsc, undefined, false, baseText === ""));
       if (stat === "M") {
         const becameEmpty = isMarkdown && headText === "" && baseText !== "";
         // The Markdown parser leaves the body outside the parsed fields.
@@ -215,7 +222,10 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
     for (const key of Object.keys(rsc.indexes ?? {})) {
       const customKey = `${rsc.name}.${key}`;
       const customFn = runCustomIndexers ? customIndexers[customKey] : undefined;
-      const values = resolveField(rec, key);
+      const dot = key.indexOf(".");
+      const isRelatedField = dot !== -1 && Object.hasOwn(rsc.relations ?? {}, key.slice(0, dot));
+      if (isRelatedField && !customFn) continue;
+      const values = isRelatedField ? [] : resolveField(rec, key);
 
       if (customFn) {
         const customValue = customFn(rec);
@@ -279,8 +289,8 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
       status === "M" &&
       oldRec &&
       !becameEmpty &&
-      (hasCustomIndexes
-        ? sameBody && sameArticle(rec, oldRec)
+      (compareArticles.has(rsc.name)
+        ? sameBody && JSON.stringify(rec) === JSON.stringify(oldRec)
         : JSON.stringify(fields) === JSON.stringify(oldFields))
     )
       return;
@@ -295,11 +305,6 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
       fields,
       ...(status === "M" && oldFields ? { oldFields } : {}),
     });
-  }
-
-  function sameArticle({ slug: _slug, ...article }: Record<string, unknown>,
-    { slug: _oldSlug, ...oldArticle }: Record<string, unknown>) {
-    return isDeepStrictEqual(article, oldArticle);
   }
 
   function processModified(
