@@ -45,9 +45,7 @@ type IncrementalThroughView = ThroughRelationMap & {
   throughRecords: SourceRecord[];
   toRecords: SourceRecord[];
 };
-type IncrementalView = (IncrementalDirectView | IncrementalThroughView) & {
-  oldLocalRows: Map<SourceRecord, unknown>;
-};
+type IncrementalView = IncrementalDirectView | IncrementalThroughView;
 type IncrementalRelationData = Map<
   string,
   Map<string, { A: IncrementalView; D: IncrementalView }>
@@ -508,7 +506,7 @@ export class IndexBuilder {
         if (!diff) continue;
         const record = makePseudo({
           ...diff,
-          fields: diff.status === "D" ? diff.fields : diff.oldFields,
+          fields: diff.status === "M" ? diff.oldFields : diff.fields,
         });
         changedRows.get(rsc.name)!.add(record);
         deletedRecords.get(rsc.name)!.set(slug, record);
@@ -526,12 +524,11 @@ export class IndexBuilder {
     }
 
     // Index lookups still describe the previous state. Additions use current
-    // records, while deletions use old diff fields and previous index values.
+    // records, while deletions use old diff fields.
     const collectTargets = async (
       sourceName: string,
       slugs: string[],
-      view: "A" | "D",
-      oldPaths: string[] = []
+      view: "A" | "D"
     ): Promise<SourceRecord[]> => {
       const added = addedRecords.get(sourceName);
       const deleted = deletedRecords.get(sourceName);
@@ -546,14 +543,7 @@ export class IndexBuilder {
       } else {
         for (const slug of unique) {
           const record = deleted?.get(slug);
-          if (!record) continue;
-          const fields = { ...record };
-          for (const field of oldPaths) {
-            if (Object.hasOwn(fields, field) || resolveField(fields, field).length) continue;
-            const rows = await previousFieldRows(this.resolver.resolveOne(sourceName), slug, field);
-            if (rows.length) fields[field] = rows.map(({ v }) => v);
-          }
-          targets.set(slug, oldPaths.length ? makePseudo({ source: sourceName, slug, status: "D", fields }) : record);
+          if (record) targets.set(slug, record);
         }
       }
       return [...targets.values()].sort((a, b) => compareOrdinal(a.slug, b.slug));
@@ -581,14 +571,9 @@ export class IndexBuilder {
       )];
     };
 
-    const missingCustomFieldsBySource = new Map<string, string[]>();
     const relationData: IncrementalRelationData = new Map();
     for (const [sourceName, data] of changedRows) {
       const rsc = this.resolver.resolveOne(sourceName);
-      // Resolved indexes omit custom field metadata.
-      const missingCustomFields = Object.keys(this.resolver["sources"]?.[sourceName]?.customIndex ?? {})
-        .filter((field) => !Object.hasOwn(this.customIndexers, `${sourceName}.${field}`));
-      missingCustomFieldsBySource.set(sourceName, missingCustomFields);
       const sourceRelations = new Map<
         string,
         { A: IncrementalView; D: IncrementalView }
@@ -600,19 +585,7 @@ export class IndexBuilder {
             (row) => deletedRows.has(row) === (view === "D")
           );
           const localKey = isThroughRelation(rel) ? rel.sourceLocalKey : rel.localKey;
-          const oldPaths = view === "D" ? missingCustomFields
-            .filter((field) => field.startsWith(key + ".")).map((field) => field.slice(key.length + 1)) : [];
-          const oldLocalRows = new Map<SourceRecord, unknown>();
-          if (oldPaths.length) {
-            for (const row of rows) {
-              const keys = Object.hasOwn(row, localKey) || resolveField(row, localKey).length
-                ? resolveIndexValues(row, localKey, undefined)
-                : (await previousFieldRows(rsc, row.slug, localKey)).map(({ v }) => v);
-              oldLocalRows.set(row, localKey.split(".")
-                .reduceRight<unknown>((value, segment) => ({ [segment]: value }), keys));
-            }
-          }
-          const keys = rows.flatMap((row) => resolveField(oldLocalRows.get(row) ?? row, localKey));
+          const keys = rows.flatMap((row) => resolveField(row, localKey));
           if (isThroughRelation(rel)) {
             const throughRecords = rows.length === 0 ? [] :
               await collectTargets(
@@ -622,8 +595,7 @@ export class IndexBuilder {
                   rel.throughForeignKey,
                   keys
                 ),
-                view,
-                oldPaths.length ? [rel.throughForeignKey, rel.throughLocalKey] : []
+                view
               );
             const toRecords = rows.length === 0 ? [] :
               await collectTargets(
@@ -633,11 +605,9 @@ export class IndexBuilder {
                   rel.targetForeignKey,
                   throughRecords.flatMap((row) => resolveField(row, rel.throughLocalKey))
                 ),
-                view,
-                oldPaths.length ? [rel.targetForeignKey, ...oldPaths] : []
+                view
               );
             return {
-              oldLocalRows,
               throughRecords,
               toRecords,
               throughMap: buildForeignKeyMap(throughRecords, rel.throughForeignKey),
@@ -652,11 +622,9 @@ export class IndexBuilder {
                 rel.foreignKey,
                 keys
               ),
-              view,
-              oldPaths.length ? [rel.foreignKey, ...oldPaths] : []
+              view
             );
           return {
-            oldLocalRows,
             targets,
             foreignMap: buildForeignKeyMap(targets, rel.foreignKey),
           };
@@ -668,29 +636,38 @@ export class IndexBuilder {
       }
     }
 
-    for (const [source] of entryGroup.entries()) {
+    const previousTargetValues = async (source: string, slug: string, field: string) => {
+      const rsc = this.resolver.resolveOne(source);
+      if (!await previousRef(rsc, slug)) return [];
+      if (field === "") return [String({})];
+      if (originalSlugsBySource.get(source)?.has(slug)) {
+        const diff = diffMap.get(source)?.get(slug);
+        const old = diff?.status === "D" ? diff.fields : diff?.oldFields;
+        if (Object.hasOwn(old ?? {}, field)) return uniqueValues([old?.[field]]);
+        return (await previousFieldRows(rsc, slug, field)).filter(({ vs }) => vs === slug).map(({ v }) => v);
+      }
+      const [record] = await loadCurrent(source, [slug]);
+      return record ? resolveIndexValues(record, field, undefined) : [];
+    };
+
+    // Read old rows across all sources before rewriting any of their indexes.
+    const updates = [];
+    for (const [source, rows] of changedRows) {
       const rsc = this.resolver.resolveOne(source);
       const relations = rsc.relations ?? {};
-
-      if (!rsc.indexes) continue;
-
-      const missingCustomFields = missingCustomFieldsBySource.get(source)!;
+      const missingCustomFields = Object.keys(this.resolver["sources"]?.[source]?.customIndex ?? {})
+        .filter((field) => !Object.hasOwn(this.customIndexers, `${source}.${field}`));
       const warnedCustomFields = new Set<string>();
-      const slugDir = rsc.indexes.slug?.dir;
-      const updatedIndexFiles = new Map<string, PrefixIndexLine[]>();
-      const updatedDictionaries = new Map<string, string | null>();
-      const rootDictionaries = new Set(Object.values(rsc.indexes).map(({ dir }) => toP(dir)));
-      const records = [...changedRows.get(rsc.name)!].map((row) => {
+      const records = [...rows].map((row) => {
         const result = { ...row };
         for (const [key, rel] of Object.entries(relations)) {
           const view = relationData.get(rsc.name)!.get(key)![
             deletedRows.has(row) ? "D" : "A"
           ];
-          const localRow = view.oldLocalRows.get(row) ?? row;
           if (isThroughRelation(rel)) {
             const throughView = view as IncrementalThroughView;
             result[key] = resolveThroughRelation(
-              localRow,
+              row,
               rel,
               throughView.throughRecords,
               throughView.toRecords,
@@ -700,7 +677,7 @@ export class IndexBuilder {
           } else {
             const directView = view as IncrementalDirectView;
             result[key] = resolveDirectRelation(
-              localRow,
+              row,
               rel,
               directView.targets,
               directView.foreignMap
@@ -710,8 +687,6 @@ export class IndexBuilder {
         return { record: result, original: row };
       });
 
-      const oldRecords = new Map(records.filter(({ original }) => deletedRows.has(original))
-        .map(({ record }) => [record.slug, record]));
       const currentFields = [];
       for (const { record, original } of records) {
         if (deletedRows.has(original)) continue;
@@ -719,32 +694,25 @@ export class IndexBuilder {
         const { slug, values } = indexed;
         const diff = diffMap.get(source)?.get(slug);
         for (const field of missingCustomFields) {
-          const items = values.get(field) ?? new Set<{ value: string; refSlug: string }>();
-          const current = new Set([...items].map(({ value }) => value));
+          const items = new Map<string, { value: string; refSlug: string }>();
+          const add = (value: string, refSlug: string) =>
+            items.set(JSON.stringify([value, refSlug]), { value, refSlug });
+          for (const { value, refSlug } of values.get(field) ?? []) add(value, refSlug);
           const supplied = Object.hasOwn(diff?.fields ?? {}, field) ? diff?.fields?.[field] : undefined;
-          for (const value of uniqueValues([supplied])) {
-            if (!current.has(value)) items.add({ value, refSlug: slug });
-            current.add(value);
-          }
+          for (const value of uniqueValues([supplied])) add(value, slug);
 
-          const previous = await previousFieldRows(rsc, slug, field);
           const suppliedOld = Object.hasOwn(diff?.oldFields ?? {}, field) ? diff?.oldFields?.[field] : undefined;
-          const removable = new Set(uniqueValues([suppliedOld]));
-          const dot = field.indexOf(".");
-          if (dot > 0 && Object.hasOwn(relations, field.slice(0, dot))) {
-            // Previous relation rows carry their target slug, even with sparse diffs.
-            for (const { v, vs } of previous) {
-              if (vs !== slug) removable.add(v);
-            }
-            const oldRecord = oldRecords.get(slug);
-            if (oldRecord) {
-              for (const value of resolveIndexValues(oldRecord, field, rsc.relations)) removable.add(value);
-            }
+          const oldValues = new Set(uniqueValues([suppliedOld]));
+          const previous = await previousFieldRows(rsc, slug, field);
+          let kept = previous.filter(({ v, vs }) =>
+            vs === slug && !items.has(JSON.stringify([v, slug])) && !oldValues.has(v));
+          const [relation, ...path] = field.split(".");
+          if (kept.length && Object.hasOwn(relations, relation)) {
+            const oldTargetValues = new Set(await previousTargetValues(relations[relation].to, slug, path.join(".")));
+            kept = kept.filter(({ v }) => !oldTargetValues.has(v));
           }
-
-          const kept = previous.filter(({ v }) => !removable.has(v) && !current.has(v));
-          for (const { v, vs } of kept) items.add({ value: v, refSlug: vs });
-          if (items.size) values.set(field, items);
+          for (const { v } of kept) add(v, slug);
+          if (items.size) values.set(field, new Set(items.values()));
           if (kept.length && originalSlugsBySource.get(source)?.has(slug) && !warnedCustomFields.has(field)) {
             this.logger?.warn?.(`[IndexBuilder] Cannot update custom index "${source}.${field}": no callback`);
             warnedCustomFields.add(field);
@@ -753,6 +721,15 @@ export class IndexBuilder {
         currentFields.push(indexed);
       }
 
+      updates.push({ rsc, records, currentFields });
+    }
+
+    for (const { rsc, records, currentFields } of updates) {
+      if (!rsc.indexes) continue;
+      const slugDir = rsc.indexes.slug?.dir;
+      const updatedIndexFiles = new Map<string, PrefixIndexLine[]>();
+      const updatedDictionaries = new Map<string, string | null>();
+      const rootDictionaries = new Set(Object.values(rsc.indexes).map(({ dir }) => toP(dir)));
       for (const status of ["D", "A"] as const) {
         const statusRecords = records.filter(({ original }) =>
           deletedRows.has(original) === (status === "D")

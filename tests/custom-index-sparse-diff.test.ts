@@ -123,3 +123,107 @@ it.each(["article", "target", "sparse target"] as const)("resolves old relation 
     '["keep","one","one"]',
   ]);
 }));
+
+type RelationCase = {
+  name: string;
+  relation?: NonNullable<StaticQLConfig["sources"][string]["relations"]>[string];
+  before?: Record<string, unknown>;
+  edits: Record<string, unknown>;
+  rows: string[][];
+  queries: Record<string, string[]>;
+  field?: "g" | "g.name";
+  callback?: string;
+  targetCallback?: boolean;
+  extractArticleCallback?: boolean;
+  manual?: DiffEntry[];
+  warns?: boolean;
+};
+
+const bySlug = { type: "belongsTo", to: "t", localKey: "parent", foreignKey: "slug" } as const;
+const byCode = { ...bySlug, foreignKey: "code" };
+const through = { type: "hasManyThrough", through: "m", to: "t", sourceLocalKey: "parent",
+  throughForeignKey: "owner", throughLocalKey: "dest", targetForeignKey: "code" } as const;
+const alias: Record<string, unknown> = { "p/a.json": { parent: "b" }, "t/b.json": { name: "Old", note: "1" } };
+const note = { "t/b.json": { name: "Old", note: "2" } };
+const keep = { callback: "Keep", targetCallback: true, before: alias, edits: note,
+  rows: [["Keep", "a", "a"], ["Old", "b", "a"]], queries: { Keep: ["a"], Old: ["a"] } };
+const aliasLink = { "m/l.json": { owner: "b", dest: "b" } };
+const order = { "p/a.json": { parent: ["x2", "x1"] },
+  "t/a.json": { code: "x2", name: "Old" }, "t/b.json": { code: "x1", name: "Other" } };
+const orderEdit = { "t/a.json": { code: "x2", name: "New" } };
+const hasOne = { ...byCode, type: "hasOne" } as const;
+const newName = { rows: [["New", "a", "a"]], queries: { Old: [], New: ["a"] } };
+const noName = { rows: [], queries: { Old: [] } };
+const nested = { ...byCode, foreignKey: "meta.code" };
+const nestedFiles = { "p/a.json": { parent: "x" }, "t/a.json": { meta: { code: "x" }, name: "Old" } };
+const nestedEdit = { "t/a.json": { meta: { code: "x" }, name: "New" } };
+
+const relationCases: RelationCase[] = [
+  { name: "alias-other-t", ...keep },
+  { name: "fixed-without", ...keep, manual: [
+    { source: "t", status: "M", slug: "b", fields: { slug: "b", note: ["2"] },
+      oldFields: { slug: "b", note: ["1"] } },
+  ] },
+  { name: "alias-through-note", ...keep, before: { ...alias, ...aliasLink },
+    relation: { ...through, targetForeignKey: "slug" } },
+  { name: "alias-both", ...keep, edits: { ...note, "p/a.json": { parent: "b", title: "change" } }, warns: true },
+  { name: "alias-batch", ...keep, before: { ...alias, "p/c.json": { parent: "b" } },
+    rows: [...keep.rows, ["Keep", "c", "c"], ["Old", "b", "c"]], queries: { Keep: ["a", "c"], Old: ["a", "c"] } },
+  { name: "order", relation: hasOne, before: order, edits: orderEdit, ...newName },
+  { name: "order-delete", relation: hasOne, before: order, edits: { "t/a.json": undefined },
+    rows: [["Other", "b", "a"]], queries: { Old: [], Other: ["a"] } },
+  { name: "order-through", relation: { ...through, type: "hasOneThrough" }, edits: orderEdit, ...newName,
+    before: { ...order, "m/k.json": { owner: "x1", dest: "x1" }, "m/l.json": { owner: "x2", dest: "x2" } } },
+  { name: "target-bare-other", field: "g", edits: { "t/b.json": undefined },
+    rows: [], queries: { "[object Object]": [] } },
+  { name: "target-bare-same", field: "g", before: { "p/a.json": { parent: "a" }, "t/a.json": { name: "Old" } },
+    edits: { "t/a.json": undefined }, rows: [], queries: { "[object Object]": [] } },
+  { name: "nested", relation: nested, before: nestedFiles, edits: nestedEdit, ...newName },
+  { name: "nested-delete", relation: nested, before: nestedFiles, edits: { "t/a.json": undefined }, ...noName },
+  { name: "nested-through", relation: { ...through, targetForeignKey: "meta.code" }, edits: nestedEdit, ...newName,
+    before: { ...nestedFiles, "m/l.json": { owner: "x", dest: "x" } } },
+  { name: "link-change", relation: { ...through, throughLocalKey: "meta.dest" }, ...noName,
+    before: { ...order, "p/a.json": { parent: "x" }, "t/a.json": { code: "x", name: "Old" },
+      "m/l.json": { owner: "x", meta: { dest: "x" } } },
+    edits: { "m/l.json": { owner: "x", meta: { dest: "y" } } } },
+  { name: "nested-both", relation: nested, before: nestedFiles, ...newName,
+    edits: { "p/a.json": { parent: "y" }, "t/a.json": { meta: { code: "y" }, name: "New" } } },
+  { name: "alias-old", callback: "Old", edits: { "t/b.json": { name: "New", note: "1" } },
+    rows: [["New", "b", "a"], ["Old", "a", "a"]], queries: { New: ["a"], Old: ["a"] } },
+  { name: "alias-same", callback: "Old", extractArticleCallback: true,
+    edits: { "p/a.json": { parent: "b", title: "A" } },
+    rows: [["Old", "a", "a"], ["Old", "b", "a"]], queries: { Old: ["a"] } },
+];
+
+it.each(relationCases)("$name updates rows by their origin", async ({
+  name, relation = bySlug, before = alias, edits, rows, queries, field = "g.name",
+  callback, targetCallback, extractArticleCallback, manual, warns,
+}) => inWorkspace(async (repo) => {
+  const config: StaticQLConfig = { sources: {
+    p: { ...source("p/*.json"), relations: { g: relation }, customIndex: { [field]: {} } },
+    t: targetCallback ? { ...source("t/*.json", { note: {} }), customIndex: { name: {} } } : source("t/*.json"),
+    ...("through" in relation ? { m: source("m/*.json") } : {}),
+  } };
+  const repository = repo(name);
+  const warn = vi.fn();
+  const sql = defineStaticQL(config)({ repository, options: { logger: { warn, info: vi.fn(), error: vi.fn(), debug: vi.fn() } } });
+  const targetIndexers: Record<string, () => string> = targetCallback ? { "t.name": () => "Keep" } : {};
+  const articleIndexers: Record<string, () => string> = callback === undefined ? {} : { "p.g.name": () => callback };
+  await writeJson(repository, before);
+  await sql.saveIndexes({ ...targetIndexers, ...articleIndexers });
+  const diff = manual ?? (await Promise.all(Object.entries(edits).map(([path, value]) =>
+    fileDiff(config, path, before[path], value, {
+      customIndexers: { ...targetIndexers, ...(extractArticleCallback && articleIndexers) },
+    })))).flat();
+  for (const [path, value] of Object.entries(edits)) {
+    if (value === undefined) await repository.removeFile(path);
+    else await writeJson(repository, { [path]: value });
+  }
+  await sql.getIndexer(targetIndexers).updateIndexesForFiles(diff);
+  expect(await indexRows(repository, `p.${field}`)).toEqual(rows.map((row) => JSON.stringify(row)).sort());
+  for (const [term, hits] of Object.entries(queries)) {
+    const { data } = await sql.from<SourceRecord, typeof field>("p").where(field, "eq", term).exec();
+    expect(data.map(({ slug }) => slug).sort()).toEqual(hits);
+  }
+  expect(warn.mock.calls).toEqual(warns ? [['[IndexBuilder] Cannot update custom index "p.g.name": no callback']] : []);
+}));
