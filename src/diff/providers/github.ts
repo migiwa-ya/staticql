@@ -38,6 +38,11 @@ export class GitHubDiffProvider implements DiffProvider {
     if (!Array.isArray(data.files)) {
       return [];
     }
+    if (data.files.length >= 300) {
+      throw new Error(
+        "The GitHub comparison reached the 300-file limit and may be truncated. Run a full index rebuild or use GitDiffProvider."
+      );
+    }
     const lines: DiffLine[] = [];
     for (const file of data.files) {
       switch (file.status) {

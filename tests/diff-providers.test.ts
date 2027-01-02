@@ -87,3 +87,13 @@ it.each([["HEAD~1", ""], ["", "HEAD"]])("passes empty comparison refs (%j, %j) t
     expect.anything()
   );
 });
+
+it.each([299, 300, 301])("checks the GitHub comparison file limit at %i files", async (count) => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+    files: Array.from({ length: count }, (_, i) => ({ status: "modified", filename: `${i}.md` })),
+  })));
+
+  const result = new GitHubDiffProvider({ repo: "org/repo" }).diffLines("main", "HEAD");
+  if (count < 300) await expect(result).resolves.toHaveLength(count);
+  else await expect(result).rejects.toThrow(/may be truncated.*full index rebuild or use GitDiffProvider/i);
+});
