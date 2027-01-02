@@ -231,7 +231,7 @@ async function generateManifest(indexDir: string, outputDir: string) {
   const files = existsSync(indexDir) ? await walkDir(indexDir) : [];
   const relativePaths = files
     .filter((f) => f.endsWith(".jsonl") && !f.endsWith(".gz"))
-    .map((f) => path.relative(path.resolve(outputDir), f));
+    .map((f) => path.relative(path.resolve(outputDir), f).split(path.sep).join("/"));
 
   const manifestPath = path.resolve(outputDir, "staticql-manifest.json");
   await fsPromises.writeFile(manifestPath, JSON.stringify(relativePaths, null, 2));

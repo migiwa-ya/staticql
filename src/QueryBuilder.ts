@@ -381,6 +381,13 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
     return result;
   }
 
+  private getJoinKeyRows(result: T[], original: T[], field: string): T[] {
+    // Prefer original keys when a preceding join overwrites a field.
+    return result.map((row, index) =>
+      resolveField(original[index], field).length ? original[index] : row
+    );
+  }
+
   /**
    * Direct relations: hasOne, hasMany, belongsTo, belongsToMany
    */
@@ -395,7 +402,8 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
       { localKey: string; foreignKey: string; type?: string }
     >;
 
-    const allLocalVals = original.flatMap((row) =>
+    const keyRows = this.getJoinKeyRows(result, original, directRel.localKey);
+    const allLocalVals = keyRows.flatMap((row) =>
       resolveField(row, directRel.localKey)
     );
     const uniqueIndexes =
@@ -420,14 +428,14 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
         directRel.type === "belongsToMany"
       ) {
         // Inverse lookup: match localKey values to foreignKey values
-        const localVals = resolveField(original[index], directRel.localKey);
+        const localVals = resolveField(keyRows[index], directRel.localKey);
         const related = foreignData.filter((targetRow) => {
           const foreignVals = resolveField(targetRow, directRel.foreignKey);
           return localVals.some((val) => foreignVals.includes(val));
         });
         return { ...row, [key]: related };
       } else {
-        const relValue = resolveDirectRelation(original[index], directRel, foreignData);
+        const relValue = resolveDirectRelation(keyRows[index], directRel, foreignData);
         return {
           ...row,
           [key]:
@@ -446,7 +454,8 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
     key: string,
     rel: ThroughRelation
   ): Promise<T[]> {
-    const sourceSlugs = original.flatMap((row) =>
+    const keyRows = this.getJoinKeyRows(result, original, rel.sourceLocalKey);
+    const sourceSlugs = keyRows.flatMap((row) =>
       resolveField(row, rel.sourceLocalKey)
     );
 
@@ -488,7 +497,7 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
 
     return result.map((row, index) => {
       const relValue = resolveThroughRelation(
-        original[index],
+        keyRows[index],
         rel,
         throughData,
         targetData

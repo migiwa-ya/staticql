@@ -1552,3 +1552,36 @@ it.each(["localKey", "sourceLocalKey"])("joins with the original %s in either or
     expect(result?.related.map((row: SourceRecord) => row.slug)).toEqual([expected]);
   }
 });
+
+it.each(["direct", "through"])("falls back to an earlier join for a missing %s key", async (kind) => {
+  const author: Relation = { type: "hasOne", to: "authors", localKey: "authorId", foreignKey: "slug" };
+  const team: Relation = kind === "direct"
+    ? { type: "hasOne", to: "teams", localKey: "author.teamId", foreignKey: "slug" }
+    : { type: "hasOneThrough", through: "links", to: "teams", sourceLocalKey: "author.teamId",
+        throughForeignKey: "teamId", throughLocalKey: "teamId", targetForeignKey: "slug" };
+  const { staticql } = await createFixture({ sources: {
+    posts: source("posts", [], { author, team }),
+    authors: source("authors", []),
+    teams: source("teams", []),
+    links: source("links", ["teamId"]),
+  } }, {
+    posts: [
+      { slug: "a", authorId: "alice", author: { teamId: "blue" } },
+      { slug: "b", authorId: "alice" },
+    ],
+    authors: [{ slug: "alice", teamId: "red" }],
+    teams: [{ slug: "blue" }, { slug: "red" }],
+    links: [{ slug: "link-blue", teamId: "blue" }, { slug: "link-red", teamId: "red" }],
+  });
+  const query = () => staticql.from<SourceRecord, string>("posts");
+  const { data } = await query().join("author").join("team").exec();
+  expect(data.map((row) => [row.slug, row.team?.slug ?? null])).toEqual([
+    ["a", "blue"],
+    ["b", "red"],
+  ]);
+  const reversed = await query().join("team").join("author").exec();
+  expect(reversed.data.map((row) => [row.slug, row.team?.slug ?? null])).toEqual([
+    ["a", "blue"],
+    ["b", null],
+  ]);
+});
