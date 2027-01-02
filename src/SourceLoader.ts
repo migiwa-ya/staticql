@@ -6,21 +6,28 @@ import {
   SourceConfigResolver as Resolver,
   SourceRecord,
 } from "./SourceConfigResolver.js";
+import type { LoggerProvider } from "./logger/LoggerProvider.js";
 import { InMemoryCacheProvider } from "./cache/InMemoryCacheProvider.js";
-import { CacheProvider } from "./cache/CacheProvider.js";
 
 /**
  * Responsible for loading and validating content from static sources.
  */
 export class SourceLoader<T extends SourceRecord> {
-  private cache: CacheProvider;
+  private warnedArraySources = new Set<string>();
+  private cache: InMemoryCacheProvider;
 
   constructor(
     private repository: StorageRepository,
     private resolver: Resolver,
-    private validator: Validator
+    private validator: Validator,
+    private logger?: LoggerProvider
   ) {
     this.cache = new InMemoryCacheProvider();
+  }
+
+  async clearCache(): Promise<void> {
+    await this.cache.clear();
+    this.warnedArraySources.clear();
   }
 
   /**
@@ -31,17 +38,50 @@ export class SourceLoader<T extends SourceRecord> {
    */
   async loadBySourceName(sourceName: string): Promise<T[]> {
     const rsc = this.resolver.resolveOne(sourceName);
-    const filePaths = await this.repository.listFiles(rsc.pattern);
-    const data: any[] = [];
+    const files = await this.readSourceFiles(rsc);
+    return this.collectSourceRecords(rsc, files);
+  }
 
-    for (const filePath of filePaths) {
-      data.push(await this.load(filePath, rsc));
+  async loadArraySourceForUpdate(rsc: RSC): Promise<T[] | undefined> {
+    if (!rsc.pattern.includes("*") || (rsc.type !== "json" && rsc.type !== "yaml")) return;
+    const files = await this.readSourceFiles(rsc, true);
+    if (files.some(({ parsed }) => Array.isArray(parsed))) {
+      return this.collectSourceRecords(rsc, files, false);
     }
+  }
 
-    const flattened =
-      Array.isArray(data) && Array.isArray(data[0]) ? data.flat() : data;
+  private async readSourceFiles(rsc: RSC, optionalListing = false) {
+    const repository = this.repository.forSource?.(rsc.name) ?? this.repository;
+    let paths: string[];
+    try {
+      paths = await repository.listFiles(rsc.pattern);
+    } catch (error) {
+      if (optionalListing) return [];
+      throw error;
+    }
+    const files = [];
+    for (const path of paths) files.push({ path, parsed: await this.readSourceFile(path, rsc) });
+    return files;
+  }
 
-    return flattened;
+  private collectSourceRecords(
+    rsc: RSC,
+    files: Awaited<ReturnType<SourceLoader<T>["readSourceFiles"]>>,
+    validateSkippedArrays = true
+  ): T[] {
+    const skipArrays = rsc.pattern.includes("*") && !Array.isArray(files[0]?.parsed);
+    return files.flatMap(({ path, parsed }) => {
+      if (skipArrays && Array.isArray(parsed)) {
+        if (validateSkippedArrays) this.validateSourceFile(parsed, path, rsc);
+        if (!this.warnedArraySources.has(rsc.name)) {
+          this.logger?.warn?.(`[SourceLoader] Skipping array files in source "${rsc.name}": first file is a single record`);
+          this.warnedArraySources.add(rsc.name);
+        }
+        return [];
+      }
+      const records = this.validateSourceFile(parsed, path, rsc);
+      return Array.isArray(records) ? records : [records];
+    });
   }
 
   /**
@@ -52,20 +92,30 @@ export class SourceLoader<T extends SourceRecord> {
    * @returns Parsed and validated content.
    */
   async load(filePath: string, rsc: RSC) {
+    return this.validateSourceFile(await this.readSourceFile(filePath, rsc), filePath, rsc);
+  }
+
+  private async readSourceFile(filePath: string, rsc: RSC) {
     let rawContent: string;
 
     try {
-      rawContent = await this.repository.readFile(filePath);
+      const repository = this.repository.forSource?.(rsc.name) ?? this.repository;
+      rawContent = await repository.readFile(filePath);
     } catch {
       throw new Error(`Target Source [${filePath}] is not found.`);
     }
 
-    const parsed = await parseByType(rsc.type, { rawContent });
+    return parseByType(rsc.type, { rawContent });
+  }
+
+  private validateSourceFile(parsed: any, filePath: string, rsc: RSC) {
     let validated = [];
 
     if (Array.isArray(parsed)) {
       parsed.map((p) => this.validator.validate(p, rsc.schema, rsc.name));
-      validated = parsed.flat();
+      validated = parsed.flat().map((record) =>
+        typeof record?.slug === "number" ? { ...record, slug: String(record.slug) } : record
+      );
     } else {
       parsed.slug = Resolver.getSlugFromPath(rsc.pattern, filePath);
       this.validator.validate(parsed, rsc.schema, rsc.name);
@@ -84,7 +134,7 @@ export class SourceLoader<T extends SourceRecord> {
    * @returns The matching validated record.
    * @throws If the source or slug is not found or fails validation.
    */
-  async loadBySlug(sourceName: string, slug: string): Promise<T> {
+  async loadBySlug(sourceName: string, slug: string, includeFileRaw = true): Promise<T> {
     const rsc = this.resolver.resolveOne(sourceName);
     if (!rsc) throw new Error(`Unknown source: ${sourceName}`);
 
@@ -100,19 +150,18 @@ export class SourceLoader<T extends SourceRecord> {
       const { parsed, raw } = await this.parseFile(filePath, rsc);
 
       if (Array.isArray(parsed)) {
-        const found = parsed.find((item) => item && item.slug === slug);
+        const found = parsed.find((item) => item && (item.slug === slug ||
+          (typeof item.slug === "number" && String(item.slug) === slug)));
         if (!found)
           throw new Error(`Slug '${slug}' not found in file: ${filePath}`);
         this.validator.validate(found, rsc.schema, rsc.name);
-        found.raw = raw;
-        return found as T;
+        return { ...found, slug, ...(includeFileRaw ? { raw } : {}) } as T;
       } else {
         this.validator.validate(parsed, rsc.schema, rsc.name);
-        parsed.raw = raw;
-        return parsed as T;
+        return { ...parsed, ...(includeFileRaw ? { raw } : {}) };
       }
     } catch (err) {
-      throw new Error(`Failed to loadBySlug: ${filePath} — ${err}`);
+      throw new Error(`Failed to loadBySlug: ${filePath} — ${err}`, { cause: err });
     }
   }
 
@@ -123,55 +172,45 @@ export class SourceLoader<T extends SourceRecord> {
    * @param slugs - Array of slug identifiers.
    * @returns An array of matched and validated records.
    */
-  async loadBySlugs(sourceName: string, slugs: string[]): Promise<T[]> {
+  async loadBySlugs(sourceName: string, slugs: string[], includeFileRaw = true): Promise<T[]> {
     const unique = [...new Set(slugs)];
 
-    return Promise.all(unique.map((slug) => this.loadBySlug(sourceName, slug)));
+    return Promise.all(unique.map((slug) => this.loadBySlug(sourceName, slug, includeFileRaw)));
   }
 
   /**
-   * Parses and validates a single file.
+   * Parses a file and derives the slug for a single record from its source path.
    * Checks slug consistency for wildcard patterns. For single-file patterns,
    * sets the slug from the file name, overriding any slug in the record.
    *
-   * @param filePath - Logical file path (may include pattern).
+   * @param filePath - Logical file path.
    * @param rsc - The resolved source configuration.
-   * @param fullPath - Actual resolved file path.
-   * @returns Parsed and validated record and raw data.
-   * @throws If the slug is inconsistent or unsupported type.
+   * @returns Parsed content and raw data.
+   * @throws If the slug is inconsistent or the source type is unsupported.
    */
   private async parseFile(
     filePath: string,
     rsc: RSC
   ): Promise<{ parsed: T; raw: string }> {
-    if (await this.cache.has(filePath)) {
-      const cached = await this.cache.get<{ parsed: T; raw: string }>(filePath);
-      if (cached) return cached;
-    }
+    const cacheKey = JSON.stringify([rsc.name, filePath]);
+    const cached = await this.cache.get<{ parsed: T; raw: string }>(cacheKey);
+    if (cached) return cached;
 
-    let raw = await this.repository.readFile(filePath);
-    let parsed = await parseByType(rsc.type, { rawContent: raw });
+    const repository = this.repository.forSource?.(rsc.name) ?? this.repository;
+    const raw = await repository.readFile(filePath);
+    const parsed = await parseByType(rsc.type, { rawContent: raw });
 
-    if (
-      !Array.isArray(parsed) &&
-      typeof parsed === "object" &&
-      parsed !== null
-    ) {
+    if (!Array.isArray(parsed) && typeof parsed === "object" && parsed !== null) {
       const slugFromPath = Resolver.getSlugFromPath(rsc.pattern, filePath);
-      const parsedObj = parsed as Record<string, unknown>;
-
-      if (!rsc.pattern.includes("*") || !parsedObj.slug) {
-        parsedObj.slug = slugFromPath;
-      } else if (!slugFromPath.includes(String(parsedObj.slug))) {
+      if (rsc.pattern.includes("*") && parsed.slug && !slugFromPath.includes(String(parsed.slug))) {
         throw new Error(
-          `Slug mismatch: expected "${slugFromPath}", got "${parsedObj.slug}" in ${filePath}`
+          `Slug mismatch: expected "${slugFromPath}", got "${parsed.slug}" in ${filePath}`
         );
       }
-
-      parsed = parsedObj;
+      parsed.slug = slugFromPath;
     }
 
-    await this.cache.set(filePath, { parsed, raw });
+    await this.cache.set(cacheKey, { parsed, raw });
 
     return { parsed, raw };
   }

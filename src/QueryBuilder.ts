@@ -361,23 +361,31 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
    * Applies configured joins (relations) to the result set.
    */
   private async applyJoins(result: T[], rsc: RSC): Promise<T[]> {
+    const original = result;
     for (const key of this.joins) {
       const rel = rsc.relations?.[key];
       if (!rel) throw new Error(`Unknown relation: ${key}`);
 
       if (rel.type === "hasOneThrough" || rel.type === "hasManyThrough") {
-        result = await this.applyThroughRelation(result, key, rel);
+        result = await this.applyThroughRelation(result, original, key, rel);
       } else if (
         rel.type === "hasOne" ||
         rel.type === "hasMany" ||
         rel.type === "belongsTo" ||
         rel.type === "belongsToMany"
       ) {
-        result = await this.applyDirectRelation(result, key, rel);
+        result = await this.applyDirectRelation(result, original, key, rel);
       }
     }
 
     return result;
+  }
+
+  private getJoinKeyRows(result: T[], original: T[], field: string): T[] {
+    // Prefer original keys when a preceding join overwrites a field.
+    return result.map((row, index) =>
+      resolveField(original[index], field).length ? original[index] : row
+    );
   }
 
   /**
@@ -385,6 +393,7 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
    */
   private async applyDirectRelation(
     result: T[],
+    original: T[],
     key: string,
     rel: DirectRelation
   ): Promise<T[]> {
@@ -393,7 +402,8 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
       { localKey: string; foreignKey: string; type?: string }
     >;
 
-    const allLocalVals = result.flatMap((row) =>
+    const keyRows = this.getJoinKeyRows(result, original, directRel.localKey);
+    const allLocalVals = keyRows.flatMap((row) =>
       resolveField(row, directRel.localKey)
     );
     const uniqueIndexes =
@@ -410,22 +420,23 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
     const uniqueSlugs = Array.from(new Set(
       relationIndexes.flatMap((index) => Object.keys(index.ref))
     ));
+    if (directRel.type === "hasOne") uniqueSlugs.sort(compareOrdinal);
     const foreignData = await this.loader.loadBySlugs(directRel.to, uniqueSlugs);
 
-    return result.map((row) => {
+    return result.map((row, index) => {
       if (
         directRel.type === "belongsTo" ||
         directRel.type === "belongsToMany"
       ) {
         // Inverse lookup: match localKey values to foreignKey values
-        const localVals = resolveField(row, directRel.localKey);
+        const localVals = resolveField(keyRows[index], directRel.localKey);
         const related = foreignData.filter((targetRow) => {
           const foreignVals = resolveField(targetRow, directRel.foreignKey);
           return localVals.some((val) => foreignVals.includes(val));
         });
         return { ...row, [key]: related };
       } else {
-        const relValue = resolveDirectRelation(row, directRel, foreignData);
+        const relValue = resolveDirectRelation(keyRows[index], directRel, foreignData);
         return {
           ...row,
           [key]:
@@ -440,10 +451,12 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
    */
   private async applyThroughRelation(
     result: T[],
+    original: T[],
     key: string,
     rel: ThroughRelation
   ): Promise<T[]> {
-    const sourceSlugs = result.flatMap((row) =>
+    const keyRows = this.getJoinKeyRows(result, original, rel.sourceLocalKey);
+    const sourceSlugs = keyRows.flatMap((row) =>
       resolveField(row, rel.sourceLocalKey)
     );
 
@@ -461,10 +474,11 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
         this.resolver.resolveOne(rel.through)
       )) ?? [];
 
-    const throughData = await this.loader.loadBySlugs(
-      rel.through,
-      this.sortRelationIndexes(uniqueSourceIndexes).map((index) => Object.keys(index.ref)).flat()
-    );
+    const single = rel.type === "hasOneThrough";
+    const throughSlugs = (single ? uniqueSourceIndexes : this.sortRelationIndexes(uniqueSourceIndexes))
+      .flatMap((index) => Object.keys(index.ref));
+    if (single) throughSlugs.sort(compareOrdinal);
+    const throughData = await this.loader.loadBySlugs(rel.through, throughSlugs);
 
     const targetSlugs = throughData.flatMap((t) =>
       resolveField(t, rel.throughLocalKey)
@@ -478,23 +492,20 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
         this.resolver.resolveOne(rel.to)
       )) ?? [];
 
-    const targetData = await this.loader.loadBySlugs(
-      rel.to,
-      this.sortRelationIndexes(uniqueTargetIndexes).map((index) => Object.keys(index.ref)).flat()
-    );
+    const relatedSlugs = (single ? uniqueTargetIndexes : this.sortRelationIndexes(uniqueTargetIndexes))
+      .flatMap((index) => Object.keys(index.ref));
+    if (single) relatedSlugs.sort(compareOrdinal);
+    const targetData = await this.loader.loadBySlugs(rel.to, relatedSlugs);
 
-    return result.map((row) => {
+    return result.map((row, index) => {
       const relValue = resolveThroughRelation(
-        row,
+        keyRows[index],
         rel,
         throughData,
         targetData
       );
 
-      return {
-        ...row,
-        [key]: rel.type === "hasOneThrough" ? relValue ?? null : relValue ?? [],
-      };
+      return { ...row, [key]: relValue };
     });
   }
 
@@ -552,23 +563,15 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
     }));
   }
 
-  /** Preserve the existing ordering of joined arrays. */
+  /** Sort joined arrays in the article's orderBy direction. Ties keep their index order. */
   private sortRelationIndexes(matched: PrefixIndexLine[]) {
-    return matched.sort((a, b) => {
-      const [, avs] = Object.entries(a.ref)[0];
-      const [, bvs] = Object.entries(b.ref)[0];
-      const av = String(avs[String(this._orderByKey)]);
-      const bv = String(bvs[String(this._orderByKey)]);
-      const aEmpty = av == null || av === "";
-      const bEmpty = bv == null || bv === "";
-      if (aEmpty || bEmpty) {
-        throw new Error("orderby need index");
-      }
-      return this._orderByDirection === "desc"
-        ? bv.localeCompare(av)
-        : av.localeCompare(bv);
-    });
-
+    const key = String(this._orderByKey);
+    const direction = this._orderByDirection === "desc" ? -1 : 1;
+    const valueOf = (line: PrefixIndexLine) => {
+      const [ref] = Object.values(line.ref);
+      return Object.hasOwn(ref, key) ? String(ref[key]) : "undefined";
+    };
+    return matched.sort((a, b) => direction * valueOf(a).localeCompare(valueOf(b)));
   }
 
   private async sortMatchedIndexes(matched: PrefixIndexLine[], rsc: RSC) {

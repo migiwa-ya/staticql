@@ -76,7 +76,7 @@ function expectedTargets(dataDir: string): string[] {
   const allPaths = listFiles(dataDir);
   const indexPaths = allPaths.filter((entry) => entry.startsWith("index/") && entry.endsWith(".jsonl") && !entry.endsWith(".gz"));
   const patterns = Object.values(staticqlConfig.sources).map((source) => source.pattern);
-  const sourcePaths = allPaths.filter((entry) => patterns.some((pattern) => SourceConfigResolver.patternTest(pattern, entry)));
+  const sourcePaths = allPaths.filter((entry) => patterns.some((pattern) => SourceConfigResolver.sourceFilePatternTest(pattern, entry)));
   return [...new Set([...indexPaths, ...sourcePaths])].sort();
 }
 
@@ -150,7 +150,7 @@ describe("staticql-gen-script CLI", () => {
     const fixture = makeFixture();
     fs.mkdirSync(path.join(fixture.dataDir, "content/herbs/sub"), { recursive: true });
     fs.writeFileSync(path.join(fixture.dataDir, "content/herbs/notes.txt"), "not a source match", "utf8");
-    fs.writeFileSync(path.join(fixture.dataDir, "content/herbs/sub/x.md"), "nested source excluded by *.md", "utf8");
+    fs.writeFileSync(path.join(fixture.dataDir, "content/herbs/sub/x.md"), "nested source matched by *.md", "utf8");
     fs.writeFileSync(path.join(fixture.dataDir, "staticql-manifest.json"), "unrelated", "utf8");
     const literalContent = "\uFEFFfirst\u2028second\u2029third </script>\n\"quoted\"";
     const literalPath = path.join(fixture.dataDir, "content/herbs/payload-literals.md");
@@ -163,7 +163,7 @@ describe("staticql-gen-script CLI", () => {
     const outputPaths = listFiles(fixture.outputDir);
     expect(outputPaths).toEqual([...expected.map((entry) => `${entry}.js`), "manifest.js"].sort());
     expect(outputPaths).not.toContain("content/herbs/notes.txt.js");
-    expect(outputPaths).not.toContain("content/herbs/sub/x.md.js");
+    expect(outputPaths).toContain("content/herbs/sub/x.md.js");
     expect(outputPaths).not.toContain("staticql-manifest.json.js");
 
     const { registrations, manifest } = executeRegistrationScripts(fixture.outputDir);
@@ -174,6 +174,30 @@ describe("staticql-gen-script CLI", () => {
     }
     expect(registrations.get("content/herbs/payload-literals.md")).toBe(literalContent);
     expect(manifest).toEqual(expected);
+  });
+
+  it("S3 emits the same paths as source listings for wildcard and exact patterns", async () => {
+    const fixture = makeFixture();
+    const patterns = ["p/*.md", "q/**/*.md", "r/*/part*.md", "s/exact.md"];
+    const paths = [
+      "p/sub/x.md", "p/sub/x.txt", "q/x.md", "q/sub/x.md", "q/sub/x.txt",
+      "r/sub/deep/part-one/x.md", "r/sub/other.md", "s/exact.md", "s/sub/exact.md",
+    ];
+    for (const file of paths) {
+      const target = path.join(fixture.dataDir, file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, file, "utf8");
+    }
+    fs.writeFileSync(fixture.configPath, JSON.stringify({
+      sources: Object.fromEntries(patterns.map((pattern, i) => [i, { pattern }])),
+    }), "utf8");
+
+    const repository = new FsRepository(fixture.dataDir);
+    const listed = (await Promise.all(patterns.map((pattern) => repository.listFiles(pattern)))).flat().sort();
+    const result = runCli(fixture);
+    expect(result.status, result.stderr).toBe(0);
+    const { registrations } = executeRegistrationScripts(fixture.outputDir);
+    expect(paths.filter((entry) => registrations.has(entry)).sort()).toEqual(listed);
   });
 
   it("loads generated payloads through ScriptRepository and matches FsRepository query results", async () => {

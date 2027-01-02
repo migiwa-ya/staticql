@@ -30,18 +30,18 @@ export class Indexer {
   public static indexPrefix = INDEX_PREFIX;
   public static indexDepth: PrefixIndexDepth = DEFAULT_INDEX_DEPTH;
 
+  private readonly cache = new InMemoryCacheProvider();
   private walker: PrefixTreeWalker;
   private builder: IndexBuilder;
 
   constructor(
-    sourceLoader: SourceLoader<SourceRecord>,
+    private readonly sourceLoader: SourceLoader<SourceRecord>,
     repository: StorageRepository,
     resolver: Resolver,
     logger: LoggerProvider,
     customIndexers?: Record<string, (value: any, record?: SourceRecord) => any>
   ) {
-    const cache = new InMemoryCacheProvider();
-    this.walker = new PrefixTreeWalker(repository, resolver, cache);
+    this.walker = new PrefixTreeWalker(repository, resolver, this.cache);
     this.builder = new IndexBuilder(
       sourceLoader,
       repository,
@@ -61,6 +61,7 @@ export class Indexer {
    * Saves indexes and slug lists for all sources.
    */
   async save(): Promise<void> {
+    await this.clearCaches();
     return this.builder.save();
   }
 
@@ -70,7 +71,16 @@ export class Indexer {
   async updateIndexesForFiles(
     diffEntries: import("./types.js").DiffEntry[]
   ): Promise<string[]> {
-    return this.builder.updateIndexesForFiles(diffEntries);
+    await this.clearCaches();
+    try {
+      return await this.builder.updateIndexesForFiles(diffEntries);
+    } finally {
+      await this.cache.clear();
+    }
+  }
+
+  private async clearCaches(): Promise<void> {
+    await Promise.all([this.sourceLoader.clearCache(), this.cache.clear()]);
   }
 
   /**

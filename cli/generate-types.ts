@@ -73,12 +73,22 @@ function generateTypeDefs(config: StaticQLConfig): string {
   typeDefs += `type SourceRecord = { slug: Index<string>; raw: string };\n\n`;
 
   const sourceTypeMapEntries: string[] = [];
+  const declaredTypeNames = new Set(["Index", "SourceRecord", "SourceTypeMap"]);
+
+  function declareType(name: string, definition: string) {
+    if (declaredTypeNames.has(name)) {
+      throw new Error("Duplicate generated type name: " + name);
+    }
+    declaredTypeNames.add(name);
+    typeDefs += "export type " + name + " = " + definition + ";\n\n";
+  }
 
   for (const [sourceName, sourceDef] of Object.entries(sources)) {
     const schema = sourceDef.schema;
-    const typeName = `${capitalize(sourceName)}Record`;
+    const sourceTypeName = capitalize(typeNamePart(sourceName));
+    const typeName = sourceTypeName + "Record";
 
-    sourceTypeMapEntries.push(`  ${sourceName}: ${typeName};`);
+    sourceTypeMapEntries.push(`  ${propertyName(sourceName)}: ${typeName};`);
 
     // define fields
     const indexFieldNames: Set<string> = new Set();
@@ -147,12 +157,18 @@ function generateTypeDefs(config: StaticQLConfig): string {
       }
     }
 
-    let finalTypeString = jsonSchemaToTypeString(schema, indexFieldNames);
+    let finalTypeString = jsonSchemaToTypeString(
+      schema,
+      indexFieldNames,
+      "",
+      true
+    );
 
-    if (sourceDef.relations) {
-      const relationFields = Object.entries(sourceDef.relations)
+    const relations = Object.entries(sourceDef.relations ?? {});
+    if (schema && relations.length > 0) {
+      const relationFields = relations
         .map(([key, rel]: [string, Relation]) => {
-          const targetType = `${capitalize(rel.to || "unknown")}Record`;
+          const targetType = capitalize(typeNamePart(rel.to ?? "unknown")) + "Record";
           const relType = rel.type;
           let valueType = targetType;
           if (
@@ -162,37 +178,39 @@ function generateTypeDefs(config: StaticQLConfig): string {
           } else if (relType === "belongsTo") {
             valueType += " | null";
           }
-          return `${key}?: ${valueType}`;
+          return `${propertyName(key)}?: ${valueType}`;
         })
         .join("; ");
-      finalTypeString = finalTypeString.replace(/^\{/, `{ ${relationFields};`);
+      finalTypeString = finalTypeString.startsWith("{")
+        ? `{ ${relationFields};${finalTypeString.slice(1)}`
+        : `${finalTypeString} & { ${relationFields} }`;
     }
 
-    typeDefs += `export type ${typeName} = SourceRecord & ${finalTypeString};\n\n`;
+    declareType(typeName, "SourceRecord & " + finalTypeString);
 
-
-    if (sourceDef.relations) {
-      for (const [key, relDef] of Object.entries(sourceDef.relations)) {
-        const valueType = [
-          "hasMany",
-          "hasManyThrough",
-          "belongsToMany",
-        ].includes(relDef.type)
-          ? "string[]"
-          : relDef.type === "belongsTo"
-          ? "string | null"
-          : "string";
-        typeDefs += `export type ${capitalize(
-          sourceName
-        )}Relation_${key} = Record<string, ${valueType}>;\n\n`;
-      }
+    for (const [key, relDef] of relations) {
+      const valueType = [
+        "hasMany",
+        "hasManyThrough",
+        "belongsToMany",
+      ].includes(relDef.type)
+        ? "string[]"
+        : relDef.type === "belongsTo"
+        ? "string | null"
+        : "string";
+      const prefix = sourceTypeName + "Relation_";
+      const relationName = prefix + key;
+      declareType(
+        identifierName.test(relationName) ? relationName : prefix + typeNamePart(key),
+        `Record<string, ${valueType}>`
+      );
     }
 
     if (customIndexFieldNames.size > 0) {
-      const union = [...customIndexFieldNames].map((f) => `'${f}'`).join(" | ");
-      typeDefs += `export type ${capitalize(
-        sourceName
-      )}CustomIndexKeys = ${union};\n\n`;
+      const union = [...customIndexFieldNames]
+        .map((field) => JSON.stringify(field))
+        .join(" | ");
+      declareType(sourceTypeName + "CustomIndexKeys", union);
     }
   }
 
@@ -211,11 +229,32 @@ function generateTypeDefs(config: StaticQLConfig): string {
 function jsonSchemaToTypeString(
   schema: any,
   indexFields: Set<string> = new Set(),
-  parentPath: string = ""
+  parentPath: string = "",
+  parenthesizeUnion = false,
+  indexed = false
 ): string {
-  if (!schema || typeof schema !== "object") return "any";
+  if (!schema || typeof schema !== "object") return indexed ? "Index<any>" : "any";
 
-  switch (schema.type) {
+  const types: unknown[] = Array.isArray(schema.type) ? schema.type : [schema.type];
+  const members = types.map((type) =>
+    schemaTypeToString(type, schema, indexFields, parentPath)
+  );
+  const typeString = members.join(" | ") || "any";
+  if (indexed) {
+    if (!types.includes("null")) return `Index<${typeString}>`;
+    const nonNull = members.filter((_, i) => types[i] !== "null");
+    return nonNull.length ? `Index<${nonNull.join(" | ")}> | null` : "null";
+  }
+  return parenthesizeUnion && members.length > 1 ? `(${typeString})` : typeString;
+}
+
+function schemaTypeToString(
+  type: unknown,
+  schema: any,
+  indexFields: Set<string>,
+  parentPath: string
+): string {
+  switch (type) {
     case "string":
       return "string";
     case "number":
@@ -223,11 +262,14 @@ function jsonSchemaToTypeString(
       return "number";
     case "boolean":
       return "boolean";
+    case "null":
+      return "null";
     case "array":
       return `${jsonSchemaToTypeString(
         schema.items,
         indexFields,
-        parentPath
+        parentPath,
+        true
       )}[]`;
     case "object":
       if (schema.properties) {
@@ -241,24 +283,33 @@ function jsonSchemaToTypeString(
             const typeStr = jsonSchemaToTypeString(
               value,
               indexFields,
-              fullPath
+              fullPath,
+              false,
+              indexFields.has(fullPath)
             );
-            const finalTypeStr = indexFields.has(fullPath)
-              ? `Index<${typeStr}>`
-              : typeStr;
-            return `${key}${isRequired ? "" : "?"}: ${finalTypeStr}`;
+            return `${propertyName(key)}${isRequired ? "" : "?"}: ${typeStr}`;
           })
           .join("; ");
         return `{ ${fields} }`;
       }
       return "{ [key: string]: any }";
     default:
-      if (Array.isArray(schema.type)) {
-        return schema.type.join(" | ");
-      }
-
       return "any";
   }
+}
+
+const identifierName = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u;
+
+function propertyName(name: string): string {
+  return identifierName.test(name) ? name : JSON.stringify(name);
+}
+
+function typeNamePart(name: string): string {
+  if (identifierName.test(name)) return name;
+
+  const words = name.split(/[^$\u200c\u200d\p{ID_Continue}]+/u);
+  const normalized = words.map(capitalize).join("");
+  return identifierName.test(normalized) ? normalized : "_" + normalized;
 }
 
 /**

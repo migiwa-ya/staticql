@@ -37,6 +37,19 @@ function stubFetch(files: Record<string, string | { status: number }>) {
 }
 
 describe("FetchRepository.listFiles remote index reads", () => {
+  it("prefers the exact MDX pattern over the Markdown prefix", async () => {
+    stubFetch({ [rootIndex]: indexLine("alpha"), "/index/mdx.slug/_index.jsonl": indexLine("beta") });
+    const repo = new FetchRepository();
+    repo.setResolver(new SourceConfigResolver({
+      ...sourceConfig,
+      mdx: { ...sourceConfig.p, pattern: "p/*.mdx" },
+    }));
+
+    await expect(repo.listFiles("p/*.mdx")).resolves.toEqual(["p/beta.mdx"]);
+    await expect(repo.listFiles("p/*.md")).resolves.toEqual(["p/alpha.md"]);
+    await expect(repo.listFiles("p/*.md-extra")).resolves.toEqual(["p/alpha.md-extra"]);
+  });
+
   it.each([403, 503])("rejects when _index.jsonl responds with HTTP %s", async (status) => {
     stubFetch({ [rootIndex]: { status } });
 
@@ -100,4 +113,26 @@ describe("FetchRepository.listFiles remote index reads", () => {
 
     await expect(repository().listFiles("p/*.md")).rejects.toThrow("HTTP 503");
   });
+});
+
+it("returns a single file for multiple indexed records", async () => {
+  stubFetch({ [rootIndex]: [indexLine("a"), indexLine("b")].join("\n") });
+  const repo = new FetchRepository();
+  repo.setResolver(new SourceConfigResolver({ p: { ...sourceConfig.p, pattern: "tags.yaml" } }));
+  await expect(repo.listFiles("tags.yaml")).resolves.toEqual(["tags.yaml"]);
+});
+
+it("encodes Fetch file URLs including gzip probes", async () => {
+  const encoded = "/p/%E6%97%A5%20%23%3F%25.md";
+  stubFetch({ [encoded]: "content", "/p/plain.md": "plain" });
+  const repo = new FetchRepository("/", { preferGzip: true });
+  const raw = "p/日 #?%.md";
+  await expect(repo.readFile(raw)).resolves.toBe("content");
+  await expect(repo.exists(raw)).resolves.toBe(true);
+  expect(await new Response(await repo.openFileStream(raw)).text()).toBe("content");
+  await expect(repo.readFile("p/plain.md")).resolves.toBe("plain");
+  expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual([
+    encoded + ".gz", encoded, encoded, encoded + ".gz", encoded,
+    "/p/plain.md.gz", "/p/plain.md",
+  ]);
 });

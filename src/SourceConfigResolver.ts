@@ -54,15 +54,7 @@ export class SourceConfigResolver {
    * Resolves all sources and returns the enriched configurations.
    */
   resolveAll(): ResolvedSourceConfig[] {
-    if (Object.values(this.cache).length !== 0) {
-      return Object.values(this.cache);
-    }
-
-    for (const [name] of Object.entries(this.sources)) {
-      this.cache[name] = this.resolveOne(name);
-    }
-
-    return Object.values(this.cache);
+    return Object.keys(this.sources).map((name) => this.resolveOne(name));
   }
 
   /**
@@ -115,26 +107,24 @@ export class SourceConfigResolver {
    * Converts a list of slugs into full paths based on a glob pattern.
    */
   static getSourcePathsBySlugs(pattern: string, slugs: string[]): string[] {
-    const extMatch = pattern.match(/\.(\w+)$/);
-    const ext = extMatch ? "." + extMatch[1] : "";
+    const ext = pattern.match(/\.[^./*]+$/)?.[0] ?? "";
+    const baseDir = this.extractBaseDir(pattern);
+    const wildcard = pattern.includes("*");
+    const paths: string[] = [];
 
-    let filteredSlugs = slugs;
+    for (const slug of slugs) {
+      const relativePath = this.slugToPath(slug);
+      if (
+        /[\\\p{Cc}]/u.test(relativePath) ||
+        /^[a-z]:\//i.test(relativePath) ||
+        relativePath.split("/").some((segment) => !segment || segment === "." || segment === "..")
+      ) continue;
 
-    if (pattern.includes("*")) {
-      const wcIdx = pattern.indexOf("*");
-      let slugPattern = pattern.slice(wcIdx);
-      slugPattern = this.pathToSlug(slugPattern).replace(/\.[^\.]+$/, "");
-      slugPattern = slugPattern
-        .replace(/\*\*/g, "([\\w-]+(--)?)*")
-        .replace(/\*/g, "[\\w-]+");
-
-      const regex = new RegExp("^" + slugPattern + "$");
-      filteredSlugs = slugs.filter((slug) => regex.test(slug));
+      const filePath = baseDir + relativePath + ext;
+      if (!wildcard || this.sourceFilePatternTest(pattern, filePath)) paths.push(filePath);
     }
 
-    return filteredSlugs.map((slug) =>
-      this.resolveFilePath(pattern, this.slugToPath(slug) + ext)
-    );
+    return paths;
   }
 
   /**
@@ -157,7 +147,8 @@ export class SourceConfigResolver {
   static extractBaseDir(globPath: string): string {
     const parts = globPath.split("/");
     const index = parts.findIndex((part) => part.includes("*"));
-    return index === -1 ? globPath : joinPath(...parts.slice(0, index)) + "/";
+    if (index === -1) return globPath;
+    return index === 0 ? "" : joinPath(...parts.slice(0, index)) + "/";
   }
 
   /**
@@ -172,7 +163,6 @@ export class SourceConfigResolver {
    * Extracts the slug from a full file path using the source glob.
    */
   static getSlugFromPath(sourcePath: string, filePath: string): string {
-    const ext = filePath.slice(filePath.lastIndexOf(".")) || "";
     const baseDir = sourcePath.includes("*")
       ? this.extractBaseDir(sourcePath)
       : sourcePath.slice(0, sourcePath.lastIndexOf("/") + 1);
@@ -180,9 +170,11 @@ export class SourceConfigResolver {
       ? filePath.slice(baseDir.length)
       : filePath;
     if (rel.startsWith("/")) rel = rel.slice(1);
-    return this.pathToSlug(rel.replace(ext, ""));
+    const dot = rel.lastIndexOf(".");
+    return this.pathToSlug(dot > rel.lastIndexOf("/") ? rel.slice(0, dot) : rel);
   }
 
+  // Standard glob matching keeps "*" within a single path segment.
   static patternTest(pattern: string, filePath: string): boolean {
     return this.globToRegExp(pattern).test(filePath);
   }
@@ -211,5 +203,37 @@ export class SourceConfigResolver {
     }
     re += "$";
     return new RegExp(re);
+  }
+
+  // Source listings and slug lookups allow "*" to span path segments.
+  static sourceFilePatternTest(pattern: string, filePath: string): boolean {
+    const glob = pattern.replace(/\\/g, "/");
+    if (!glob.includes("*")) return glob === filePath;
+
+    // Track reachable path offsets without backtracking over wildcard matches.
+    const tokens = glob.match(/\*{2,}\/|\*+|[^*]+/g)!;
+    let reachable = new Uint8Array(filePath.length + 1);
+    reachable[0] = 1;
+
+    for (const token of tokens) {
+      const next = new Uint8Array(reachable.length);
+      if (token.startsWith("*")) {
+        const directoriesOnly = token.endsWith("/");
+        let canConsume = false;
+        for (let i = 0; i < reachable.length; i++) {
+          if (reachable[i] || (canConsume && (!directoriesOnly || filePath[i - 1] === "/"))) {
+            next[i] = 1;
+          }
+          canConsume ||= reachable[i] === 1;
+        }
+      } else {
+        for (let i = 0; i <= filePath.length - token.length; i++) {
+          if (reachable[i] && filePath.startsWith(token, i)) next[i + token.length] = 1;
+        }
+      }
+      reachable = next;
+    }
+
+    return reachable[filePath.length] === 1;
   }
 }

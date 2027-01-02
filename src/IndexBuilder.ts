@@ -15,16 +15,17 @@ import {
   ThroughRelationMap,
 } from "./types.js";
 import { StorageRepository } from "./repository/StorageRepository.js";
+import { isNotFoundError } from "./repository/errors.js";
 import { SourceLoader } from "./SourceLoader";
 import { LoggerProvider } from "./logger/LoggerProvider";
 import { joinPath, toI, toP, toParent } from "./utils/path.js";
-import { mapSetToObject } from "./utils/normalize.js";
+import { mapSetToObject, parsePrefixDict } from "./utils/normalize.js";
 import { PrefixIndexLine } from "./utils/typs.js";
 import { IIndexReader } from "./IIndexReader.js";
 import {
   getPrefixIndexPath,
   isThroughRelation,
-  indexSort,
+  compareIndexLines,
   compareOrdinal,
 } from "./constants.js";
 
@@ -143,16 +144,17 @@ export class IndexBuilder {
 
       const records = await this.buildRecords(rsc);
 
-      const prefixes = this.getPrefixIndexPathByResolvedRecords(records, rsc);
+      const fields = records.map(({ record, original }) => this.extractIndexField(record, original, rsc));
+      const prefixes = this.getPrefixIndexPathByResolvedRecords(fields, rsc);
 
-      const entries = this.createIndexLines(records, prefixes, rsc);
+      const entries = this.createIndexLines(fields, prefixes, rsc);
 
       // Create Prefix Indexes (parallel writes)
       const indexWrites: Promise<void>[] = [];
       for await (const [path, contents] of Array.from(entries)) {
         for (const [_, contentEntries] of contents) {
           const raw = contentEntries
-            .sort(indexSort())
+            .sort(compareIndexLines)
             .map((c) => JSON.stringify(c))
             .join("\n");
 
@@ -178,7 +180,22 @@ export class IndexBuilder {
    * @param diffEntries - List of file change entries.
    */
   async updateIndexesForFiles(diffEntries: DiffEntry[]): Promise<string[]> {
-    const originalEntries = [...diffEntries];
+    const entries = diffEntries.map((entry) => ({ ...entry, slug: String(entry.slug) }));
+    const replacements = new Map<string, { deleted?: DiffEntry; current?: DiffEntry }>();
+    for (const entry of entries) {
+      const key = JSON.stringify([entry.source, entry.slug]);
+      const pair = replacements.get(key) ?? {};
+      if (entry.status === "D") pair.deleted = entry;
+      else pair.current = entry;
+      replacements.set(key, pair);
+    }
+    let originalEntries = entries.flatMap((entry): DiffEntry[] => {
+      const { deleted, current } = replacements.get(JSON.stringify([entry.source, entry.slug]))!;
+      if (!deleted || !current) return [entry];
+      if (entry !== current) return [];
+      const oldFields = deleted.fields ?? current.oldFields;
+      return [{ ...current, status: "M", ...(oldFields === undefined ? {} : { oldFields }) }];
+    });
     const allSourceConfigs = this.resolver.resolveAll();
     const affectedSlugs = new Map<string, Set<string>>();
     const throughRecordsBySource = new Map<string, Promise<SourceRecord[]>>();
@@ -187,10 +204,134 @@ export class IndexBuilder {
       [...new Set(
         values.flat(Infinity).filter((value) => value != null).map(String)
       )];
-    const entryValues = (entry: DiffEntry, field: string): string[] => {
+    const previousFiles = new Map<string, Promise<Map<string, PrefixIndexLine[]>>>();
+    const previousRows = (path: string) => {
+      if (!previousFiles.has(path)) {
+        previousFiles.set(path, (async () => {
+          const rows = new Map<string, PrefixIndexLine[]>();
+          for await (const line of this.reader.readIndexFileLines(path, false)) {
+            for (const [slug, ref] of Object.entries(line.ref)) {
+              if (!rows.has(slug)) rows.set(slug, []);
+              rows.get(slug)!.push({ ...line, ref: { [slug]: ref } });
+            }
+          }
+          return rows;
+        })());
+      }
+      return previousFiles.get(path)!;
+    };
+    const slugIndexPath = (rsc: RSC, slug: string) => {
+      const index = rsc.indexes?.slug;
+      return index && toI(index.dir, getPrefixIndexPath(slug, index.depth));
+    };
+    const previousRef = async (rsc: RSC, slug: string) => {
+      const path = slugIndexPath(rsc, slug);
+      if (!path) return undefined;
+      const ref = (await previousRows(path)).get(slug)?.find((line) => line.v === slug)?.ref;
+      return ref && Object.hasOwn(ref, slug) ? ref[slug] : undefined;
+    };
+    const previousFieldRows = async (rsc: RSC, slug: string, field: string) => {
+      const index = rsc.indexes?.[field];
+      const ref = await previousRef(rsc, slug);
+      if (!index || !Object.hasOwn(ref ?? {}, field)) return [];
+      return (await Promise.all(ref![field].map(async (prefix) =>
+        (await previousRows(toI(index.dir, prefix))).get(slug) ?? []
+      ))).flat();
+    };
+    const arraySourceRecords = new Map<string, Map<string, SourceRecord>>();
+    for (const source of new Set(originalEntries.map((entry) => entry.source))) {
+      const rsc = this.resolver.resolveOne(source);
+      if (!rsc.pattern.includes("*") || (rsc.type !== "json" && rsc.type !== "yaml")) continue;
+      const entries = originalEntries.filter((entry) => entry.source === source);
+      const slugs = [...new Set(entries.filter((entry) => entry.status !== "D").map((entry) => entry.slug))];
+      if (!slugs.length) continue;
+      const repository = this.repository.forSource?.(source) ?? this.repository;
+      let hasMissingPath = false;
+      for (const path of Resolver.getSourcePathsBySlugs(rsc.pattern, slugs)) {
+        try {
+          if (!await repository.exists(path)) {
+            hasMissingPath = true;
+            break;
+          }
+        } catch {
+          // Let the normal record load handle an inconclusive existence check.
+        }
+      }
+      if (!hasMissingPath) continue;
+      const rows = await this.sourceLoader.loadArraySourceForUpdate(rsc);
+      if (!rows || !rsc.indexes?.slug) continue;
+      const current = new Map(rows.map((row) => [row.slug, row]));
+      arraySourceRecords.set(source, current);
+
+      // Changing the first file can change visibility of otherwise unchanged arrays.
+      const previous = new Set<string>();
+      for await (const line of this.reader.readForwardPrefixIndexLines(rsc.indexes.slug.dir, Infinity)) {
+        for (const slug of Object.keys(line.ref)) previous.add(slug);
+      }
+      originalEntries = originalEntries.filter((entry) => entry.source !== source);
+      const explicit = new Set(entries.map((entry) => entry.slug));
+      for (const entry of entries) {
+        if (current.has(entry.slug)) {
+          if (entry.status !== "D") {
+            originalEntries.push(entry);
+          } else {
+            originalEntries.push({
+              source, slug: entry.slug, status: "M",
+              ...(entry.fields === undefined ? {} : { oldFields: entry.fields }),
+            });
+          }
+        } else if (previous.has(entry.slug)) {
+          originalEntries.push({ ...entry, status: "D", fields: entry.status === "M" ? entry.oldFields : entry.fields });
+        }
+      }
+      for (const slug of current.keys()) {
+        if (!previous.has(slug) && !explicit.has(slug)) originalEntries.push({ source, slug, status: "A" });
+      }
+      for (const slug of previous) {
+        if (!current.has(slug) && !explicit.has(slug)) originalEntries.push({ source, slug, status: "D" });
+      }
+    }
+    const currentRecords = new Map<string, Map<string, Promise<SourceRecord | undefined>>>();
+    const arrayLookups = new Map<string, Promise<Map<string, SourceRecord> | undefined>>();
+    const loadCurrent = async (source: string, slugs: string[]) => {
+      const arrayRecords = arraySourceRecords.get(source);
+      if (arrayRecords) return [...new Set(slugs)].flatMap((slug) => {
+        const record = arrayRecords.get(slug);
+        return record ? [record] : [];
+      });
+      if (!currentRecords.has(source)) currentRecords.set(source, new Map());
+      const records = currentRecords.get(source)!;
+      const missing = [...new Set(slugs)].filter((slug) => !records.has(slug));
+      if (missing.length) {
+        const loaded = this.sourceLoader.loadBySlugs(source, missing, false).then((rows) =>
+          new Map(rows.map((record) => [record.slug, record]))
+        ).catch(async (error: unknown) => {
+          if (!(error instanceof Error) || !isNotFoundError(error.cause)) throw error;
+          // A related source may have array files even when it has no diff entries.
+          if (!arrayLookups.has(source)) {
+            arrayLookups.set(source, this.sourceLoader.loadArraySourceForUpdate(this.resolver.resolveOne(source))
+              .then((rows) => rows && new Map(rows.map((row) => [row.slug, row]))));
+          }
+          const arrayRecords = await arrayLookups.get(source);
+          if (!arrayRecords || missing.some((slug) => !arrayRecords.has(slug))) throw error;
+          arraySourceRecords.set(source, arrayRecords);
+          return arrayRecords;
+        });
+        for (const slug of missing) records.set(slug, loaded.then((rows) => rows.get(slug)));
+      }
+      return Promise.all(slugs.map((slug) => records.get(slug)!)).then((rows) =>
+        rows.filter((row): row is SourceRecord => row !== undefined)
+      );
+    };
+    const entryValues = async (entry: DiffEntry, field: string): Promise<string[]> => {
       if (field === "slug") return [entry.slug];
-      const values = [entry.fields?.[field]];
-      if (entry.status === "M") values.push(entry.oldFields?.[field]);
+      const previous = await previousFieldRows(this.resolver.resolveOne(entry.source), entry.slug, field);
+      const oldValue = entry.status === "D" ? entry.fields?.[field] : entry.oldFields?.[field];
+      const values = [oldValue, previous.map((line) => line.v)];
+      if (entry.status !== "D") {
+        const [current] = await loadCurrent(entry.source, [entry.slug]);
+        values.push(current ? resolveField(current, field) : entry.fields?.[field]);
+      }
       return uniqueValues(values);
     };
     const addAffectedSlugs = (source: string, slugs: string[]) => {
@@ -230,7 +371,7 @@ export class IndexBuilder {
         for (const rel of Object.values(sourceRsc.relations ?? {})) {
           if (isThroughRelation(rel)) {
             if (rel.through === entry.source) {
-              const keys = entryValues(entry, rel.throughForeignKey);
+              const keys = await entryValues(entry, rel.throughForeignKey);
               addAffectedSlugs(
                 sourceRsc.name,
                 await findReferencingSlugs(
@@ -242,7 +383,7 @@ export class IndexBuilder {
             }
 
             if (rel.to === entry.source) {
-              const targetKeys = new Set(entryValues(entry, rel.targetForeignKey));
+              const targetKeys = new Set(await entryValues(entry, rel.targetForeignKey));
               if (targetKeys.size) {
                 // throughLocalKey has no guaranteed generated index. Scan the
                 // current through records; changed/deleted through records are
@@ -274,7 +415,7 @@ export class IndexBuilder {
               }
             }
           } else if (rel.to === entry.source) {
-            const keys = entryValues(entry, rel.foreignKey);
+            const keys = await entryValues(entry, rel.foreignKey);
             addAffectedSlugs(
               sourceRsc.name,
               await findReferencingSlugs(sourceRsc.name, rel.localKey, keys)
@@ -296,37 +437,50 @@ export class IndexBuilder {
     for (const [source, candidateSlugs] of affectedSlugs) {
       const alreadyChanged = originalSlugsBySource.get(source) ??
         new Set<string>();
-      const records = await this.sourceLoader.loadBySlugs(
+      const records = await loadCurrent(
         source,
         [...candidateSlugs].filter((slug) => !alreadyChanged.has(slug))
       );
-      const rsc = this.resolver.resolveOne(source);
-      for (const record of records) {
-        const fields: Record<string, unknown> = {};
-        for (const field of Object.keys(rsc.indexes ?? {})) {
-          const customIndexer = this.customIndexers[`${rsc.name}.${field}`];
-          fields[field] = customIndexer
-            ? customIndexer(record)
-            : resolveField(record, field);
-        }
-        fields.slug = record.slug;
-        propagatedEntries.push({
-          status: "M",
-          source,
-          slug: record.slug,
-          fields,
-          oldFields: { ...fields },
-        });
+      for (const { slug } of records) {
+        propagatedEntries.push({ status: "M", source, slug });
       }
     }
 
     diffEntries = [...originalEntries, ...propagatedEntries];
     const entryGroup: EntryGroup = new Map();
-    const touched: string[] = [];
+    const touched = new Set<string>();
+    const emptiedDirs = new Set<string>();
+    const removeFile = async (path: string) => {
+      try {
+        await this.repository.removeFile(path);
+      } catch (error) {
+        const isEnoent = typeof error === "object" && error !== null &&
+          "code" in error && error.code === "ENOENT";
+        if (!isNotFoundError(error) && !isEnoent) throw error;
+      }
+    };
+    const removeGzipSibling = async (path: string) => {
+      if (touched.has(path)) return;
+      const gzipPath = path + ".gz";
+      if (await this.repository.exists(gzipPath)) await removeFile(gzipPath);
+    };
+    const writeIndexFile = async (path: string, data: string) => {
+      await removeGzipSibling(path);
+      await this.repository.writeFile(path, data);
+      touched.add(path);
+    };
+    const removeIndexFile = async (path: string) => {
+      await removeGzipSibling(path);
+      await removeFile(path);
+      touched.add(path);
+      emptiedDirs.add(toParent(path));
+    };
 
     for (const entry of diffEntries) {
-      const statuses: Array<"A" | "D"> = entry.status === "M"
-        ? entry.oldFields ? ["D", "A"] : ["A"]
+      const replaces = entry.status === "A" &&
+        await previousRef(this.resolver.resolveOne(entry.source), entry.slug);
+      const statuses: Array<"A" | "D"> = entry.status === "M" || replaces
+        ? ["D", "A"]
         : [entry.status];
       if (!entryGroup.has(entry.source)) entryGroup.set(entry.source, new Map());
       const source = entryGroup.get(entry.source)!;
@@ -358,7 +512,7 @@ export class IndexBuilder {
       const slugsToLoad = [...addOrMod].map((p) => p.slug);
 
       /* --- 2. 実ファイルをロード (存在する想定だけ) -------------- */
-      const loaded = await this.sourceLoader.loadBySlugs(source, slugsToLoad);
+      const loaded = await loadCurrent(source, slugsToLoad);
 
       if (!changedRows.has(rsc.name)) changedRows.set(rsc.name, new Set());
       addedRecords.set(rsc.name, new Map(loaded.map((rec) => [rec.slug, rec])));
@@ -392,7 +546,7 @@ export class IndexBuilder {
     }
 
     function makePseudo(diff: DiffEntry): SourceRecord {
-      const record = { slug: diff.slug, ...diff.fields } as SourceRecord;
+      const record = { ...diff.fields, slug: diff.slug } as SourceRecord;
       Object.defineProperty(record, PSEUDO_FIELDS, {
         value: diff.fields ?? {},
         enumerable: true,
@@ -400,139 +554,8 @@ export class IndexBuilder {
       return record;
     }
 
-    // Preserve the existing missing-relation errors independently of the
-    // complete datasets used below. Only changed sources need resolving.
-    const legacy = new Map(changedRows);
-    for (const [sourceName, allData] of changedRows) {
-      const originalSlugs = originalSlugsBySource.get(sourceName);
-      if (!originalSlugs) continue;
-      const data = new Set(
-        [...allData].filter((row) => originalSlugs.has(row.slug))
-      );
-      if (!data.size) continue;
-      const rsc = this.resolver.resolveOne(sourceName);
-      const relations = rsc.relations ?? [];
-
-      for (const rel of Object.values(relations)) {
-        if (isThroughRelation(rel)) {
-          // is through relation
-
-          if (!legacy.get(rel.to)) {
-            let through = legacy.get(rel.through);
-            if (!through) {
-              const prefixIndexLine = (
-                await Promise.all(
-                  [...data].flatMap((s) =>
-                    resolveField(s, rel.sourceLocalKey).map((value) =>
-                      this.reader.findIndexLines(
-                        rel.through,
-                        rel.throughForeignKey,
-                        value
-                      )
-                    )
-                  )
-                )
-              )
-                .flat()
-                .filter((i): i is PrefixIndexLine => !!i);
-
-              if (!prefixIndexLine || !prefixIndexLine.length)
-                throw new Error(
-                  `[${rsc.name}] failed to find index lines for through relation: source=${rel.through}, field=${rel.throughForeignKey}`
-                );
-
-              // extracts reference slugs
-              const slugs = prefixIndexLine
-                .map((i) => Object.keys(i?.ref))
-                .flat();
-
-              through = new Set(
-                await this.sourceLoader.loadBySlugs(rel.through, slugs)
-              );
-
-              if (!through.size) {
-                throw new Error(
-                  `[${rsc.name}] is trying to relate to a non-existent [${rel.to}] source via [${rel.through}], or there is an inconsistency in the index. Please check and correct the existence of the difference file and source file, or rebuild the index.`
-                );
-              }
-
-              legacy.set(rel.through, through);
-            }
-
-            let to = legacy.get(rel.to);
-            if (!to) {
-              const prefixIndexLine = (
-                await Promise.all(
-                  [...through].flatMap((s) =>
-                    resolveField(s, rel.throughLocalKey).map((value) =>
-                      this.reader.findIndexLines(
-                        rel.to,
-                        rel.targetForeignKey,
-                        value
-                      )
-                    )
-                  )
-                )
-              )
-                .flat()
-                .filter((i): i is PrefixIndexLine => !!i);
-
-              // extracts reference slugs
-              const slugs = prefixIndexLine
-                .map((i) => Object.keys(i?.ref))
-                .flat();
-
-              to = new Set(await this.sourceLoader.loadBySlugs(rel.to, slugs));
-
-              if (!to.size) {
-                throw new Error(
-                  `[${rsc.name}] is trying to relate to a non-existent [${rel.to}] source, or there is an inconsistency in the index. Please check and correct the existence of the difference file and source file, or rebuild the index.`
-                );
-              }
-
-              legacy.set(rel.to, to);
-            }
-          }
-        } else {
-          // is direct relation
-
-          if (!legacy.get(rel.to)) {
-            const localKeys = [...data]
-              .map((s): string[] => resolveField(s, rel.localKey))
-              .flat();
-            const prefixIndexLine = (
-              await Promise.all(
-                localKeys.map((k) =>
-                  this.reader.findIndexLines(rel.to, rel.foreignKey, k)
-                )
-              )
-            )
-              .flat()
-              .filter((i): i is PrefixIndexLine => !!i);
-
-            // extracts reference slugs
-            const slugs = prefixIndexLine
-              .map((i) => Object.keys(i?.ref))
-              .flat();
-
-            const to = new Set(
-              await this.sourceLoader.loadBySlugs(rel.to, slugs)
-            );
-
-            if (!to.size) {
-              throw new Error(
-                `[${rsc.name}] is trying to relate to a non-existent [${rel.to}] source, or there is an inconsistency in the index. Please check and correct the existence of the difference file and source file, or rebuild the index.`
-              );
-            }
-
-            legacy.set(rel.to, to);
-          }
-        }
-      }
-    }
-
     // Index lookups still describe the previous state. Additions use current
-    // records, while deletions must resolve the old values from diff fields.
+    // records, while deletions use old diff fields.
     const collectTargets = async (
       sourceName: string,
       slugs: string[],
@@ -541,7 +564,7 @@ export class IndexBuilder {
       const added = addedRecords.get(sourceName);
       const deleted = deletedRecords.get(sourceName);
       const unique = [...new Set(slugs)];
-      const records = await this.sourceLoader.loadBySlugs(
+      const records = await loadCurrent(
         sourceName,
         unique.filter((slug) => !deleted?.has(slug) && !added?.has(slug))
       );
@@ -554,7 +577,7 @@ export class IndexBuilder {
           if (record) targets.set(slug, record);
         }
       }
-      return [...targets.values()];
+      return [...targets.values()].sort((a, b) => compareOrdinal(a.slug, b.slug));
     };
 
     const findSlugs = async (
@@ -562,6 +585,13 @@ export class IndexBuilder {
       field: string,
       keys: string[]
     ): Promise<string[]> => {
+      const rsc = this.resolver.resolveOne(sourceName);
+      if (field === "slug" && rsc.indexes?.slug) {
+        const slugs = await Promise.all(keys.map(async (key) =>
+          (await previousRef(rsc, key)) ? key : undefined
+        ));
+        return slugs.filter((slug): slug is string => slug !== undefined);
+      }
       const lines = await Promise.all(
         keys.map((key) => this.reader.findIndexLines(sourceName, field, key))
       );
@@ -585,6 +615,8 @@ export class IndexBuilder {
           const rows = [...data].filter(
             (row) => deletedRows.has(row) === (view === "D")
           );
+          const localKey = isThroughRelation(rel) ? rel.sourceLocalKey : rel.localKey;
+          const keys = rows.flatMap((row) => resolveField(row, localKey));
           if (isThroughRelation(rel)) {
             const throughRecords = rows.length === 0 ? [] :
               await collectTargets(
@@ -592,7 +624,7 @@ export class IndexBuilder {
                 await findSlugs(
                   rel.through,
                   rel.throughForeignKey,
-                  rows.flatMap((row) => resolveField(row, rel.sourceLocalKey))
+                  keys
                 ),
                 view
               );
@@ -619,7 +651,7 @@ export class IndexBuilder {
               await findSlugs(
                 rel.to,
                 rel.foreignKey,
-                rows.flatMap((row) => resolveField(row, rel.localKey))
+                keys
               ),
               view
             );
@@ -635,16 +667,30 @@ export class IndexBuilder {
       }
     }
 
-    for (const [source] of entryGroup.entries()) {
+    const previousTargetValues = async (source: string, slug: string, field: string) => {
       const rsc = this.resolver.resolveOne(source);
-      const relations = rsc.relations ?? [];
+      if (field === "") return await previousRef(rsc, slug) ? [String({})] : [];
+      const diff = originalSlugsBySource.get(source)?.has(slug) ? diffMap.get(source)?.get(slug) : undefined;
+      const old = diff?.status === "D" ? diff.fields : diff?.oldFields;
+      if (Object.hasOwn(old ?? {}, field)) return uniqueValues([old?.[field]]);
+      if (!await previousRef(rsc, slug)) return [];
+      if (diff) {
+        return (await previousFieldRows(rsc, slug, field)).filter(({ vs }) => vs === slug).map(({ v }) => v);
+      }
+      const [record] = await loadCurrent(source, [slug]);
+      return record ? resolveIndexValues(record, field, undefined) : [];
+    };
 
-      if (!rsc.indexes || !relations) continue;
-
-      const recordStatuses = new Map<SourceRecord, "A" | "D">();
-      const records = [...changedRows.get(rsc.name)!].map((row) => {
+    // Read old rows across all sources before rewriting any of their indexes.
+    const updates = [];
+    for (const [source, rows] of changedRows) {
+      const rsc = this.resolver.resolveOne(source);
+      const relations = rsc.relations ?? {};
+      const missingCustomFields = Object.keys(this.resolver["sources"]?.[source]?.customIndex ?? {})
+        .filter((field) => !Object.hasOwn(this.customIndexers, `${source}.${field}`));
+      const warnedCustomFields = new Set<string>();
+      const records = [...rows].map((row) => {
         const result = { ...row };
-        recordStatuses.set(result, deletedRows.has(row) ? "D" : "A");
         for (const [key, rel] of Object.entries(relations)) {
           const view = relationData.get(rsc.name)!.get(key)![
             deletedRows.has(row) ? "D" : "A"
@@ -669,107 +715,174 @@ export class IndexBuilder {
             );
           }
         }
-        return result;
+        return { record: result, original: row };
       });
 
+      const currentFields = [];
+      for (const { record, original } of records) {
+        if (deletedRows.has(original)) continue;
+        const indexed = this.extractIndexField(record, original, rsc);
+        const { slug, values } = indexed;
+        const diff = diffMap.get(source)?.get(slug);
+        for (const field of missingCustomFields) {
+          const items = new Map<string, { value: string; refSlug: string }>();
+          const add = (value: string, refSlug: string) =>
+            items.set(JSON.stringify([value, refSlug]), { value, refSlug });
+          for (const { value, refSlug } of values.get(field) ?? []) add(value, refSlug);
+          const supplied = Object.hasOwn(diff?.fields ?? {}, field) ? diff?.fields?.[field] : undefined;
+          for (const value of uniqueValues([supplied])) add(value, slug);
+
+          const suppliedOld = Object.hasOwn(diff?.oldFields ?? {}, field) ? diff?.oldFields?.[field] : undefined;
+          const oldValues = new Set(uniqueValues([suppliedOld]));
+          const previous = await previousFieldRows(rsc, slug, field);
+          let kept = previous.filter(({ v, vs }) =>
+            vs === slug && !items.has(JSON.stringify([v, slug])) && !oldValues.has(v));
+          const [relation, ...path] = field.split(".");
+          if (kept.length && Object.hasOwn(relations, relation)) {
+            const oldTargetValues = new Set(await previousTargetValues(relations[relation].to, slug, path.join(".")));
+            kept = kept.filter(({ v }) => !oldTargetValues.has(v));
+          }
+          for (const { v } of kept) add(v, slug);
+          if (items.size) values.set(field, new Set(items.values()));
+          if (kept.length && originalSlugsBySource.get(source)?.has(slug) && !warnedCustomFields.has(field)) {
+            this.logger?.warn?.(`[IndexBuilder] Cannot update custom index "${source}.${field}": no callback`);
+            warnedCustomFields.add(field);
+          }
+        }
+        currentFields.push(indexed);
+      }
+
+      updates.push({ rsc, records, currentFields });
+    }
+
+    for (const { rsc, records, currentFields } of updates) {
+      if (!rsc.indexes) continue;
+      const slugDir = rsc.indexes.slug?.dir;
+      const updatedIndexFiles = new Map<string, PrefixIndexLine[]>();
+      const updatedDictionaries = new Map<string, string | null>();
+      const rootDictionaries = new Set(Object.values(rsc.indexes).map(({ dir }) => toP(dir)));
       for (const status of ["D", "A"] as const) {
-        const statusRecords = records.filter((row) =>
-          recordStatuses.get(row) === status
+        const statusRecords = records.filter(({ original }) =>
+          deletedRows.has(original) === (status === "D")
         );
         if (!statusRecords.length) continue;
-        const prefixes = this.getPrefixIndexPathByResolvedRecords(statusRecords, rsc);
-        const entries = this.createIndexLines(statusRecords, prefixes, rsc, status);
+        const deletesByPath = new Map<string, Set<string>>();
+        const previousPrefixes = new Map<string, Map<string, Set<string>>>();
+        if (status === "D") {
+          for (const { original: { slug } } of statusRecords) {
+            const previous = await previousRef(rsc, slug);
+            if (!previous) continue;
 
-        for await (const [path, contents] of Array.from(entries)) {
-          let data: Set<PrefixIndexLine> = new Set();
-          if (await this.repository.exists(path)) {
-            const existedRaw = await this.repository.readFile(path);
-            data = new Set(existedRaw.split("\n").map((raw) => JSON.parse(raw)));
-          }
-
-          for (const [entryStatus, contentEntries] of contents) {
-            for (const c of contentEntries) {
-              if (entryStatus === "A") {
-                const same = [...data].find((e) => e.v === c.v && e.vs === c.vs);
-                if (same) {
-                  same.ref = { ...same.ref, ...c.ref };
-                } else {
-                  data.add(c);
-                }
-              } else if (entryStatus === "D") {
-                for (const same of [...data].filter((e) => e.v === c.v && e.vs === c.vs)) {
-                  for (const slug of Object.keys(c.ref)) delete same.ref[slug];
-                  if (Object.keys(same.ref).length === 0) data.delete(same);
-                }
-              }
-
-              const raw = [...data]
-                .sort(indexSort())
-                .map((c) => JSON.stringify(c))
-                .join("\n");
-
-              if (!raw.length) {
-                await this.repository.removeDir(toParent(path));
-                touched.push(path);
-              } else {
-                await this.repository.writeFile(path, raw);
-                touched.push(path);
+            const paths = new Map<string, Set<string>>();
+            previousPrefixes.set(slug, paths);
+            for (const [field, index] of Object.entries(rsc.indexes)) {
+              if (!Object.hasOwn(previous, field)) continue;
+              const prefixes = previous[field];
+              if (prefixes.length) paths.set(field, new Set(prefixes));
+              for (const prefix of prefixes) {
+                const path = toI(index.dir, prefix);
+                if (!deletesByPath.has(path)) deletesByPath.set(path, new Set());
+                deletesByPath.get(path)!.add(slug);
               }
             }
           }
-
         }
+
+        const fields = status === "A" ? currentFields :
+          statusRecords.filter(({ original }) => !previousPrefixes.has(original.slug))
+            .map(({ record, original }) => this.extractIndexField(record, original, rsc, false));
+        const prefixes = this.getPrefixIndexPathByResolvedRecords(fields, rsc);
+        const entries = this.createIndexLines(fields, prefixes, rsc, status);
+        for (const [slug, paths] of previousPrefixes) prefixes.set(slug, paths);
+
+        for (const path of new Set([...entries.keys(), ...deletesByPath.keys()])) {
+          const updated = updatedIndexFiles.get(path);
+          const exists = updated ? updated.length > 0 : await this.repository.exists(path);
+          const data = new Map<string, PrefixIndexLine>();
+          const key = (line: PrefixIndexLine, slug: string) => JSON.stringify([line.v, line.vs, slug]);
+          const isSlugFile = slugDir && path.startsWith(slugDir);
+          if (exists) {
+            const lines = updated ??
+              (isSlugFile || (status === "D" && previousFiles.has(path))
+                ? [...(await previousRows(path)).values()].flat()
+                : (await this.repository.readFile(path)).split("\n")
+                    .filter((line) => line.trim()).map((line): PrefixIndexLine => JSON.parse(line)));
+            for (const line of lines) {
+              for (const [slug, ref] of Object.entries(line.ref)) {
+                if (deletesByPath.get(path)?.has(slug)) continue;
+                data.set(key(line, slug), { ...line, ref: { [slug]: ref } });
+              }
+            }
+          }
+
+          for (const [entryStatus, contentEntries] of entries.get(path) ?? []) {
+            for (const line of contentEntries) {
+              const rowKey = key(line, Object.keys(line.ref)[0]);
+              if (entryStatus === "A") data.set(rowKey, line);
+              else data.delete(rowKey);
+            }
+          }
+
+          const lines = [...data.values()].sort(compareIndexLines);
+          if (status === "D") updatedIndexFiles.set(path, lines);
+          if (lines.length) {
+            const raw = lines.map((line) => JSON.stringify(line)).join("\n");
+            await writeIndexFile(path, raw);
+          } else if (exists) {
+            await removeIndexFile(path);
+          }
+        }
+
         for (const [path, value] of this.collectPrefixDirs(prefixes, rsc)) {
-          if (status === "A") {
-            if (await this.repository.exists(path)) {
-              const existsRaw = await this.repository.readFile(path);
-              const existed = new Set(existsRaw.split("\n").map((raw) => raw));
-              for (const prefixString of value) {
-                existed.add(prefixString);
-              }
-              const raw = [...existed]
-                .sort(compareOrdinal)
-                .map((c) => c)
-                .join("\n");
-
-              await this.repository.writeFile(path, raw);
-              touched.push(path);
+          const previous = updatedDictionaries.get(path);
+          const exists = previous !== undefined ? previous !== null : await this.repository.exists(path);
+          const raw = previous ?? (exists ? await this.repository.readFile(path) : "");
+          const existing = new Set(parsePrefixDict(raw));
+          for (const prefix of value) {
+            if (status === "A") {
+              existing.add(prefix);
             } else {
-              const raw = [...value]
-                .sort(compareOrdinal)
-                .map((c) => c)
-                .join("\n");
-
-              await this.repository.writeFile(path, raw);
-              touched.push(path);
-            }
-          } else {
-            if (!(await this.repository.exists(path))) continue;
-            const existsRaw = await this.repository.readFile(path);
-            const existed = new Set(existsRaw.split("\n").map((raw) => raw));
-
-            for (const prefixString of [...value]) {
-              const dir = joinPath(toParent(path), prefixString);
-              if (!(await this.repository.exists(dir))) {
-                if (existed.has(prefixString)) existed.delete(prefixString);
+              const child = joinPath(toParent(path), prefix);
+              const indexPath = toI(child);
+              const dictPath = toP(child);
+              const hasIndex = updatedIndexFiles.has(indexPath)
+                ? updatedIndexFiles.get(indexPath)!.length > 0 : await this.repository.exists(indexPath);
+              const hasDict = updatedDictionaries.has(dictPath)
+                ? updatedDictionaries.get(dictPath) !== null : await this.repository.exists(dictPath);
+              if (!hasIndex && !hasDict) {
+                existing.delete(prefix);
               }
             }
+          }
 
-            if (existed.size === 0) {
-              await this.repository.removeDir(toParent(path));
-              touched.push(path);
-            } else {
-              const raw = [...existed].join("\n");
-
-              await this.repository.writeFile(path, raw);
-              touched.push(path);
-            }
+          const updated = [...existing].sort(compareOrdinal).join("\n");
+          const keep = existing.size > 0 || (rootDictionaries.has(path) &&
+            await this.repository.exists(toI(toParent(path))));
+          if (status === "D") updatedDictionaries.set(path, keep ? updated : null);
+          if (!keep && exists) {
+            await removeIndexFile(path);
+          } else if (keep && (!exists || updated !== raw)) {
+            await writeIndexFile(path, updated);
           }
         }
       }
     }
 
-    return touched;
+    for (const dir of emptiedDirs) {
+      if (!(await this.repository.exists(dir))) continue;
+      let files: string[];
+      try {
+        files = await this.repository.listFiles(dir);
+      } catch {
+        continue;
+      }
+      if (!files.length && !(await this.repository.exists(toI(dir))) &&
+          !(await this.repository.exists(toP(dir)))) {
+        await this.repository.removeDir(dir);
+      }
+    }
+
+    return [...touched];
   }
 
   /**
@@ -790,7 +903,9 @@ export class IndexBuilder {
 
     const loadedArrays = await Promise.all(
       Array.from(sourceNames).map((sourceName) =>
-        this.sourceLoader.loadBySourceName(sourceName)
+        this.sourceLoader.loadBySourceName(sourceName).then((records) =>
+          records.sort((a, b) => compareOrdinal(a.slug, b.slug))
+        )
       )
     );
     const dataMap = Array.from(sourceNames).reduce<
@@ -839,7 +954,7 @@ export class IndexBuilder {
         }
       }
 
-      return result;
+      return { record: result, original: row };
     });
 
     return records;
@@ -849,48 +964,22 @@ export class IndexBuilder {
    * Organize the prefix directory paths for each index file location from resolved records.
    */
   private getPrefixIndexPathByResolvedRecords(
-    records: SourceRecord[],
+    records: ReturnType<IndexBuilder["extractIndexField"]>[],
     rsc: RSC
   ): Map<string, Map<string, Set<string>>> {
     const indexes = rsc.indexes!;
-    const indexFields = Array.from(new Set(Object.keys(indexes)));
     const prefixes = new Map<string, Map<string, Set<string>>>();
 
-    for (const record of records) {
+    for (const { slug, values } of records) {
       const paths = new Map<string, Set<string>>();
-      for (const field of indexFields) {
-        let fieldValues = resolveIndexValues(record, field, rsc.relations);
-
-        // For custom indexers, resolveField returns empty because the field
-        // doesn't exist on the record. Use the custom indexer callback instead.
-        if (fieldValues.length === 0 && this.customIndexers) {
-          for (const [key, callback] of Object.entries(this.customIndexers)) {
-            if (key.endsWith(`.${field}`)) {
-              try {
-                const customValue = callback(record);
-                if (customValue != null) {
-                  const arr = Array.isArray(customValue) ? customValue : [customValue];
-                  fieldValues = arr.map((v) => String(v));
-                }
-              } catch {
-                // skip
-              }
-              break;
-            }
-          }
-        }
-
-        for (const fieldValue of fieldValues) {
-          const prefix = getPrefixIndexPath(
-            fieldValue,
-            indexes[field].depth
-          );
-
-          if (!paths.get(field)) paths.set(field, new Set());
-          paths.get(field)?.add(prefix);
-        }
+      for (const field of Object.keys(indexes)) {
+        const entries = values.get(field);
+        if (!entries) continue;
+        paths.set(field, new Set(
+          [...entries].map(({ value }) => getPrefixIndexPath(value, indexes[field].depth))
+        ));
       }
-      prefixes.set(record.slug, paths);
+      prefixes.set(slug, paths);
     }
 
     return prefixes;
@@ -900,18 +989,13 @@ export class IndexBuilder {
    * Organize the map of search keys for the PrefixIndexLine.
    */
   private createIndexLines(
-    records: SourceRecord[],
+    records: ReturnType<IndexBuilder["extractIndexField"]>[],
     prefixes: Map<string, Map<string, Set<string>>>,
     rsc: RSC,
     statusOverride: "A" | "D" = "A"
   ) {
-    if (!rsc.indexes) return [];
-
-    const indexFields = Object.keys(rsc.indexes);
-
-    const rawPrefixIndexLines = records.map((record) =>
-      this.extractIndexField(record, rsc)
-    );
+    const indexes = rsc.indexes!;
+    const indexFields = Object.keys(indexes);
 
     const slugsPerFieldKeys = new Map<
       string,
@@ -924,7 +1008,7 @@ export class IndexBuilder {
       >
     >();
 
-    for (const line of rawPrefixIndexLines) {
+    for (const line of records) {
       if (!slugsPerFieldKeys.has(line.slug)) {
         slugsPerFieldKeys.set(line.slug, new Map());
       }
@@ -940,14 +1024,10 @@ export class IndexBuilder {
         if (!indexValueSlugs) continue;
 
         for (const { value, refSlug } of indexValueSlugs) {
-          const values = Array.isArray(value) ? value : [value];
-
-          for (const v of values) {
-            if (!fieldMap.has(v)) {
-              fieldMap.set(v, new Map());
-            }
-            fieldMap.get(v)!.set(refSlug, true);
+          if (!fieldMap.has(value)) {
+            fieldMap.set(value, new Map());
           }
+          fieldMap.get(value)!.set(refSlug, true);
         }
       }
     }
@@ -962,7 +1042,7 @@ export class IndexBuilder {
       for (const [fieldName, valueMap] of fieldMap) {
         for (const [value, refMap] of valueMap) {
           for (const [refSlug] of refMap) {
-            const indexConfig = rsc.indexes[fieldName];
+            const indexConfig = indexes[fieldName];
             const root = getPrefixIndexPath(value, indexConfig.depth);
             const path = toI(indexConfig.dir, root);
 
@@ -1008,6 +1088,10 @@ export class IndexBuilder {
       for (const [fieldName, prefixes] of fieldMap.entries()) {
         const indexConfig = rsc.indexes[fieldName];
         for (const prefix of prefixes) {
+          if (!prefix) {
+            if (!result.has(indexConfig.dir)) result.set(indexConfig.dir, new Set());
+            continue;
+          }
           const parts = prefix.split("/");
 
           let path = indexConfig.dir;
@@ -1035,7 +1119,7 @@ export class IndexBuilder {
   /**
    * Extract index field from SourceRecord.
    */
-  private extractIndexField(record: SourceRecord, rsc: RSC) {
+  private extractIndexField(record: SourceRecord, original: SourceRecord, rsc: RSC, runCustomIndexers = true) {
     const indexFields = Object.keys(rsc.indexes ?? {});
     const values: Map<
       string,
@@ -1063,14 +1147,19 @@ export class IndexBuilder {
         continue;
       }
 
-      let valueArr = resolveIndexValues(record, field, rsc.relations);
-      let valueSlugs = new Array(valueArr.length).fill(record.slug);
-      if (rsc.relations?.hasOwnProperty(ref)) {
+      const relation = rsc.relations?.[ref];
+      const isRawLocalKey = field === ref && relation &&
+        field === (isThroughRelation(relation) ? relation.sourceLocalKey : relation.localKey);
+      const valueArr = isRawLocalKey
+        ? resolveIndexValues(original, field, undefined)
+        : resolveIndexValues(record, field, rsc.relations);
+      let valueSlugs = new Array(valueArr.length).fill(original.slug);
+      if (!isRawLocalKey && rsc.relations?.hasOwnProperty(ref)) {
         valueSlugs = resolveField(record, `${ref}.slug`);
       }
 
       for (let i = 0; valueArr.length > i; i++) {
-        if (valueArr[i] != null || valueSlugs[i] != null) {
+        if (valueArr[i] != null) {
           if (!values.has(field)) values.set(field, new Set());
           values
             .get(field)
@@ -1079,7 +1168,7 @@ export class IndexBuilder {
       }
     }
 
-    if (rsc.indexes && this.customIndexers) {
+    if (runCustomIndexers && rsc.indexes && this.customIndexers) {
       for (const [customName, _] of Object.entries(rsc.indexes)) {
         if (
           !Object.prototype.hasOwnProperty.call(
@@ -1090,17 +1179,18 @@ export class IndexBuilder {
           continue;
 
         try {
+          const pseudoFields = (record as SourceRecord & {
+            [PSEUDO_FIELDS]?: Record<string, unknown>;
+          })[PSEUDO_FIELDS];
+          if (pseudoFields && Object.hasOwn(pseudoFields, customName)) continue;
+
           const callback = this.customIndexers[`${rsc.name}.${customName}`];
           const customValue = callback(record);
-
-          if (customValue !== undefined && customValue !== null) {
+          const items = Array.isArray(customValue) ? customValue.flat(Infinity) : [customValue];
+          for (const item of items) {
+            if (item == null) continue;
             if (!values.has(customName)) values.set(customName, new Set());
-            const arr = Array.isArray(customValue)
-              ? customValue
-              : [customValue];
-            for (const v of arr) {
-              values.get(customName)?.add({ value: v, refSlug: record.slug });
-            }
+            values.get(customName)!.add({ value: String(item), refSlug: original.slug });
           }
         } catch (e) {
           this.logger?.warn?.(
@@ -1110,6 +1200,6 @@ export class IndexBuilder {
       }
     }
 
-    return { slug: record.slug, values };
+    return { slug: original.slug, values };
   }
 }

@@ -5,6 +5,7 @@ import path from "node:path";
 import { defineStaticQL, type StaticQLConfig } from "../src/index.js";
 import { FsRepository } from "../src/repository/FsRepository.js";
 import { SourceConfigResolver } from "../src/SourceConfigResolver.js";
+import type { SourceRecord } from "../src/types.js";
 import type { PrefixIndexLine } from "../src/utils/typs.js";
 
 describe("single-file sources (#51)", () => {
@@ -54,6 +55,56 @@ describe("single-file sources (#51)", () => {
       .flatMap((content) => content.split("\n").filter(Boolean))
       .map((line) => JSON.parse(line) as PrefixIndexLine);
     expect(lines.map((line) => line.v)).toEqual(["about"]);
+  });
+
+  test.each([
+    { type: "markdown", ext: "md", content: "---\nslug: post\ntitle: Title\n---\n" },
+    { type: "json", ext: "json", content: '{"slug":"post","title":"Title"}' },
+  ])("uses the indexed path slug when reading a $type object", async ({ type, ext, content }) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "staticql-path-slug-"));
+    temporaryDirs.push(dir);
+    const repository = new FsRepository(dir);
+    await repository.writeFile(`content/blog/post.${ext}`, content);
+    const staticql = defineStaticQL({ sources: {
+      posts: { type, pattern: `content/*.${ext}`, schema: {} },
+    } })({ repository });
+    await staticql.saveIndexes();
+
+    await expect(staticql.from("posts").find("blog--post")).resolves.toMatchObject({ slug: "blog--post", raw: content });
+    expect((await staticql.from("posts").exec()).data.map(({ slug }) => slug)).toEqual(["blog--post"]);
+  });
+
+  test("rejects a slug mismatch when reading a wildcard source", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "staticql-slug-mismatch-"));
+    temporaryDirs.push(dir);
+    const repository = new FsRepository(dir);
+    const filePath = "content/blog/post.json";
+    await repository.writeFile(filePath, '{"slug":"unrelated","title":"Title"}');
+    const staticql = defineStaticQL({ sources: {
+      posts: { type: "json", pattern: "content/*.json", schema: {} },
+    } })({ repository });
+
+    await expect(staticql.from("posts").find("blog--post"))
+      .rejects.toThrow(`Slug mismatch: expected "blog--post", got "unrelated" in ${filePath}`);
+  });
+
+  test("uses each source pattern for a cached read of the same file", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "staticql-shared-file-"));
+    temporaryDirs.push(dir);
+    const repository = new FsRepository(dir);
+    await repository.writeFile("content/blog/post.json", '{"blogSlug":"post"}');
+    const staticql = defineStaticQL({ sources: {
+      content: {
+        type: "json", pattern: "content/*.json", schema: {},
+        relations: { related: { type: "hasOne", to: "blog", localKey: "blogSlug", foreignKey: "slug" } },
+      },
+      blog: { type: "json", pattern: "content/blog/*.json", schema: {} },
+    } })({ repository });
+    await staticql.saveIndexes();
+
+    const { data } = await staticql.from<SourceRecord & { related: SourceRecord | null }>("content")
+      .join("related").exec();
+    expect(data[0]).toMatchObject({ slug: "blog--post", related: { slug: "post" } });
   });
 
   test.each([

@@ -138,7 +138,12 @@ export function resolveThroughRelation(
 
   if (rel.type === "hasOneThrough") {
     return targets.length > 0 ? targets[0] : null;
-  } else {
-    return targets;
   }
+
+  const seen = new Set<string>();
+  return targets.filter(({ slug }) => {
+    if (seen.has(slug)) return false;
+    seen.add(slug);
+    return true;
+  });
 }

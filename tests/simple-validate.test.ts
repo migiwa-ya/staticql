@@ -98,3 +98,13 @@ describe("simpleValidate", () => {
     });
   });
 });
+
+test("validates the matching type in unions with arrays and objects", () => {
+  const schema = { type: ["string", "array", "object"], items: { type: "number" }, required: ["name"] };
+  expect(() => simpleValidate("hello", schema)).not.toThrow();
+  expect(() => simpleValidate("hello", { ...schema, type: ["object", "string"] })).not.toThrow();
+  expect(() => simpleValidate([1], schema)).not.toThrow();
+  expect(() => simpleValidate({ name: "a" }, schema)).not.toThrow();
+  expect(() => simpleValidate(["wrong"], schema)).toThrow("value[0]");
+  expect(() => simpleValidate({}, schema)).toThrow("Missing required field: 'value.name'");
+});

@@ -2,7 +2,9 @@ import { SourceConfigResolver } from "../SourceConfigResolver.js";
 import { parsePrefixDict } from "../utils/normalize.js";
 import { joinPath, toI, toP } from "../utils/path.js";
 import type { StorageRepository } from "./StorageRepository.js";
+import { encodePath } from "./encodePath.js";
 import { NotFoundError } from "./errors.js";
+import { fileReadRoutes } from "./fileReadRoutes.js";
 
 export type ScriptAbsencePolicy = "lenient" | "manifest";
 
@@ -36,6 +38,7 @@ export class ScriptRepository implements StorageRepository {
   private readonly baseUrl: string;
   private readonly absence: ScriptAbsencePolicy;
   private resolver?: SourceConfigResolver;
+  private readonly sourceViews = new Map<string, StorageRepository>();
   private readonly contents = new Map<string, string>();
   private readonly registered = new Set<string>();
   private readonly pending = new Map<string, Promise<string>>();
@@ -107,8 +110,35 @@ export class ScriptRepository implements StorageRepository {
     }
   }
 
+  forSource(sourceName: string): StorageRepository {
+    let view = this.sourceViews.get(sourceName);
+    if (!view) {
+      view = {
+        forSource: this.forSource.bind(this),
+        listFiles: (pattern) => this.listSourceFiles(pattern, sourceName),
+        readFile: this.readFile.bind(this),
+        openFileStream: this.openFileStream.bind(this),
+        exists: this.exists.bind(this),
+        writeFile: this.writeFile.bind(this),
+        removeFile: this.removeFile.bind(this),
+        removeDir: this.removeDir.bind(this),
+        setResolver: this.setResolver.bind(this),
+      };
+      fileReadRoutes.set(view, () => this);
+      this.sourceViews.set(sourceName, view);
+    }
+    return view;
+  }
+
   async listFiles(pattern: string): Promise<string[]> {
-    const source = this.resolver?.resolveAll().find((entry) => pattern.startsWith(entry.pattern));
+    return this.listSourceFiles(pattern);
+  }
+
+  private async listSourceFiles(pattern: string, sourceName?: string): Promise<string[]> {
+    const sources = this.resolver?.resolveAll() ?? [];
+    const source = sources.find((entry) => entry.name === sourceName && pattern === entry.pattern)
+      ?? sources.find((entry) => pattern === entry.pattern)
+      ?? sources.find((entry) => pattern.startsWith(entry.pattern));
     if (!source) return [];
 
     const entries = await this.readAllIndexes(`index/${source.name}.slug`);
@@ -158,7 +188,7 @@ export class ScriptRepository implements StorageRepository {
   }
 
   private loadScript(urlPath: string, registeredPath: string, requireRegistration: boolean): Promise<string> {
-    const url = new URL(urlPath, this.baseUrl).href;
+    const url = new URL(encodePath(urlPath), this.baseUrl).href;
     return new Promise((resolve, reject) => {
       const script = document.createElement("script");
       script.src = url;

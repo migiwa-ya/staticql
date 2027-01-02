@@ -1,4 +1,5 @@
 import { StorageRepository } from "./StorageRepository.js";
+import { SourceConfigResolver as Resolver } from "../SourceConfigResolver.js";
 import { NotFoundError } from "./errors.js";
 
 /**
@@ -8,7 +9,7 @@ export interface R2Bucket {
   put(key: string, value: string | ArrayBuffer | ReadableStream): Promise<void>;
   get(key: string): Promise<R2ObjectBody | null>;
   delete(key: string): Promise<void>;
-  list(options?: { prefix?: string }): Promise<R2Objects>;
+  list(options?: { prefix?: string; cursor?: string }): Promise<R2Objects>;
 }
 
 /**
@@ -25,6 +26,8 @@ export interface R2ObjectBody {
  */
 export interface R2Objects {
   objects: { key: string }[];
+  truncated?: boolean;
+  cursor?: string;
 }
 
 /**
@@ -43,15 +46,36 @@ export class R2Repository implements StorageRepository {
   /**
    * Lists file paths in the R2 bucket under a given prefix.
    *
-   * Supports wildcard patterns by trimming after `*`.
-   *
    * @param prefix - Path prefix or glob (e.g. "content/*.md").
-   * @returns Sorted list of matching object keys.
+   * @returns Sorted paths relative to the repository prefix.
    */
   async listFiles(prefix: string): Promise<string[]> {
-    const path = prefix.replace(/\*.*$/, "");
-    const list = await this.bucket.list({ prefix: path });
-    return list.objects.map((obj) => obj.key).sort();
+    const wildcard = prefix.indexOf("*");
+    const keyPrefix = wildcard === -1 ? prefix : prefix.slice(0, wildcard);
+    const namespaceLength = this.buildKey("").length;
+    const keys = await this.listKeys(this.buildKey(keyPrefix));
+    const paths = keys.map((key) => key.slice(namespaceLength));
+    if (wildcard !== -1) {
+      return paths.filter((path) => Resolver.sourceFilePatternTest(prefix, path)).sort();
+    }
+    const hasExtension = /[^/]+\.[^/.]+$/.test(prefix);
+    if (!prefix || (!hasExtension && !paths.includes(prefix))) return paths.sort();
+    const directory = prefix.endsWith("/") ? prefix : prefix + "/";
+    return paths.filter((path) => path === prefix || path.startsWith(directory)).sort();
+  }
+
+  private async listKeys(prefix: string): Promise<string[]> {
+    const keys: string[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await this.bucket.list(cursor === undefined ? { prefix } : { prefix, cursor });
+      for (const { key } of page.objects) {
+        if (key.startsWith(prefix)) keys.push(key);
+      }
+      if (!page.truncated) return keys;
+      if (!page.cursor || page.cursor === cursor) throw new Error("Invalid R2 listing cursor");
+      cursor = page.cursor;
+    }
   }
 
   /**
@@ -116,12 +140,14 @@ export class R2Repository implements StorageRepository {
   }
 
   /**
-   * Deletes the specified file from the R2 bucket.
-   *
-   * @param path - Key to delete.
+   * Deletes all keys beneath the specified directory.
    */
   async removeDir(path: string): Promise<void> {
-    const fullKey = this.buildKey(path);
-    await this.bucket.delete(fullKey);
+    const directory = path.replace(/\/+$/, "");
+    if (!directory) throw new Error("R2 directory path must not be empty");
+
+    // Finish listing before deleting so pagination cannot skip removed keys.
+    const keys = await this.listKeys(this.buildKey(directory + "/"));
+    for (const key of keys) await this.bucket.delete(key);
   }
 }

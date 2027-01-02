@@ -1,5 +1,7 @@
+import { parseJSON } from "../src/parser/json.js";
 import { describe, test, expect } from "vitest";
 import { parseYAML } from "../src/parser/yaml.js";
+import { parseFrontMatter } from "../src/parser/frontMatter.js";
 
 describe("parseYAML", () => {
   describe("blank lines (#46)", () => {
@@ -211,32 +213,32 @@ describe("parseYAML", () => {
       ["apostrophe inside plain value", "s: it's # c", { s: "it's" }],
       ["flow continuation comment", "tags: [a, # c\n  b]", { tags: ["a", "b"] }],
       ["plain flow continuation", 'tags: [a\n  "b # c\n  d]', { tags: ['a "b d'] }],
-      ["tab before quoted value", 'a:\t"x # y" # c', { a: '"x # y"' }],
-      ["no space before quoted value", 'a:"x # y" # c', { a: '"x # y"' }],
-      ["tab before list value", '- a:\t"x # y" # c', [{ a: '"x # y"' }]],
+      ["tab before quoted value", 'a:\t"x # y" # c', { a: "x # y" }],
+      ["no space before quoted value", 'a:"x # y" # c', { a: "x # y" }],
+      ["tab before list value", '- a:\t"x # y" # c', [{ a: "x # y" }]],
     ])("removes inline comments: %s", (_name, rawContent, expected) => {
       expect(parseYAML({ rawContent: rawContent as string })).toEqual(expected);
     });
 
     test.each([
-      ["double quotes", 'a: "x # y"', { a: '"x # y"' }],
-      ["single quotes and trailing comment", "b: 'p # q' # r", { b: "'p # q'" }],
+      ["double quotes", 'a: "x # y"', { a: "x # y" }],
+      ["single quotes and trailing comment", "b: 'p # q' # r", { b: "p # q" }],
       ["hash without preceding space", "a: a#b", { a: "a#b" }],
       ["URL fragment", "url: http://x/#frag", { url: "http://x/#frag" }],
-      ["escaped double quote", String.raw`a: "x\" # y"`, { a: String.raw`"x\" # y"` }],
-      ["even backslashes close quote", String.raw`a: "x\\" # y`, { a: String.raw`"x\\"` }],
-      ["escaped single quote", "a: 'it''s # y'", { a: "'it''s # y'" }],
+      ["escaped double quote", String.raw`a: "x\" # y"`, { a: 'x" # y' }],
+      ["even backslashes close quote", String.raw`a: "x\\" # y`, { a: "x\\" }],
+      ["escaped single quote", "a: 'it''s # y'", { a: "it's # y" }],
       ["quoted comment-like continuation", 'tags: ["a\n  # b\n  c"]', { tags: ["a # b c"] }],
       ["quoted inline continuation", 'tags: ["a\n  b # c"]', { tags: ["a b # c"] }],
-      ["tab after colon", 'a:\t"x # y"', { a: '"x # y"' }],
-      ["no whitespace after colon", 'a:"x # y"', { a: '"x # y"' }],
-      ["tab after list key", '- a:\t"x # y"', [{ a: '"x # y"' }]],
+      ["tab after colon", 'a:\t"x # y"', { a: "x # y" }],
+      ["no whitespace after colon", 'a:"x # y"', { a: "x # y" }],
+      ["tab after list key", '- a:\t"x # y"', [{ a: "x # y" }]],
       ["new quoted flow element", 'tags: [a,\n  "b # c"]', { tags: ["a", "b # c"] }],
-      ["after plain array", 'tags: [a]\nlabel: "x # y"', { tags: ["a"], label: '"x # y"' }],
-      ["after plain array with comment", 'tags: [a]\nlabel: "x # y" # c', { tags: ["a"], label: '"x # y"' }],
-      ["after quoted array", 'tags: ["a"]\nlabel: "x # y"', { tags: ["a"], label: '"x # y"' }],
-      ["after quoted array with comment", 'tags: ["a"]\nlabel: "x # y" # c', { tags: ["a"], label: '"x # y"' }],
-      ["after nested array", 'tags: [[a], b]\nlabel: "x # y" # c', { tags: ["[a]", "b"], label: '"x # y"' }],
+      ["after plain array", 'tags: [a]\nlabel: "x # y"', { tags: ["a"], label: "x # y" }],
+      ["after plain array with comment", 'tags: [a]\nlabel: "x # y" # c', { tags: ["a"], label: "x # y" }],
+      ["after quoted array", 'tags: ["a"]\nlabel: "x # y"', { tags: ["a"], label: "x # y" }],
+      ["after quoted array with comment", 'tags: ["a"]\nlabel: "x # y" # c', { tags: ["a"], label: "x # y" }],
+      ["after nested array", 'tags: [[a], b]\nlabel: "x # y" # c', { tags: ["[a]", "b"], label: "x # y" }],
     ])("preserves literal hashes: %s", (_name, rawContent, expected) => {
       expect(parseYAML({ rawContent: rawContent as string })).toEqual(expected);
     });
@@ -330,4 +332,129 @@ describe("parseYAML", () => {
       expect(result).toEqual({ key: undefined });
     });
   });
+});
+
+test("treats URL, time and quoted colon list items as scalars", () => {
+  const items = ["https://example.com/a", "10:30", '"a: b"'];
+  const expected = ["https://example.com/a", "10:30", "a: b"];
+  expect(parseYAML({ rawContent: items.map((item) => "- " + item).join("\n") })).toEqual(expected);
+  expect(parseYAML({ rawContent: "items:\n" + items.map((item) => "  - " + item).join("\n") })).toEqual({ items: expected });
+});
+
+test("reads same-indent arrays with sibling keys, comments and nested objects", () => {
+  const rawContent = "title: A\ntags:\n\n# tags\n- a\n\n- b\nmeta:\n  items:\n  - name: N\n    tags:\n    - x\n    - y\n  count: 1\nend: B";
+  expect(parseYAML({ rawContent })).toEqual({
+    title: "A", tags: ["a", "b"], meta: { items: [{ name: "N", tags: ["x", "y"] }], count: 1 }, end: "B",
+  });
+  expect(parseYAML({ rawContent: "- tags:\n  - a\n  name: N\n- name: M" })).toEqual([{ tags: ["a"], name: "N" }, { name: "M" }]);
+});
+
+test("splits inline YAML arrays only at unquoted commas", () => {
+  const rawContent = String.raw`tags: ["a, b", 'it''s, fine', "a\", b", c, 007]`;
+  expect(parseYAML({ rawContent })).toEqual({ tags: ["a, b", "it's, fine", 'a", b', "c", "007"] });
+});
+
+test.each([
+  ["BOM", "\uFEFF---\nname: A\n---\nbody", { name: "A" }],
+  ["empty block", "---\n---\nname: Body\n---\n", {}],
+  ["closing line suffix", "---\nname: A\n---title\nnext: B\n---\n", { name: "A" }],
+  ["CRLF", "\uFEFF---\r\nname: A\r\n--- \t\r\nbody", { name: "A" }],
+])("reads front matter with %s", (_name, rawContent, expected) => {
+  expect(parseFrontMatter({ rawContent })).toEqual(expected);
+});
+
+test.each([
+  ["opening whitespace across lines", "\uFEFF---\u3000\n \t\nname: A\n---\n", { name: "A" }],
+  ["four closing hyphens", "---\nname: A\n----\nnext: B\n---\n", { name: "A" }],
+  ["body on the closing line", "---\nname: A\n--- body\nnext: B\n---\n", { name: "A" }],
+  ["full-width space on the closing line", "---\nname: A\n---\u3000\nnext: B\n---\n", { name: "A" }],
+  ["an empty block with closing whitespace", "---\n---\u3000\nname: Body\n---\n", {}],
+  ["a suffix immediately after the opening", "---\n---title\nname: A\n---\n", { name: "A" }],
+  ["a suffixed CRLF closing line", "---\r\nname: A\r\n---body\r\n", { name: "A" }],
+])("E2 reads front matter with %s", (_name, rawContent, expected) => {
+  expect(parseFrontMatter({ rawContent })).toEqual(expected);
+});
+
+test.each([
+  ["after a block marker", "desc: |\n  intro\n  - point\nnext: 1", { next: 1 }],
+  ["after a text value", "a: text\n  - x\nb: 1", { a: "text", b: 1 }],
+  ["at the same indentation as the keys", "a: 1\n- x\nb: 2", { a: 1, b: 2 }],
+  ["after a more deeply indented list", "t:\n    - a\n  - b\nn: 1", { t: ["a", "b"], n: 1 }],
+])("keeps later YAML keys after an unexpected list item %s", (_name, rawContent, expected) => {
+  expect(parseYAML({ rawContent })).toMatchObject(expected);
+});
+
+test("E3 keeps an outer list item out of a nested list with shallower continuation", () => {
+  const rawContent = "k1:\n  - name: N\n    tags:\n        - x\n      - y\n  - name: M";
+  expect(parseYAML({ rawContent })).toEqual({ k1: [{ name: "N", tags: ["x", "y"] }, { name: "M" }] });
+});
+
+test("E3 accepts items at the key indentation only if the first item starts there", () => {
+  expect(parseYAML({ rawContent: "t:\n    - a\n- b\nn: 1" })).toEqual({ t: ["a"], n: 1 });
+  expect(parseYAML({ rawContent: "t:\n- a\n  - b\n- c\nn: 1" })).toEqual({ t: ["a", "b", "c"], n: 1 });
+});
+
+test("strips a leading BOM from YAML and JSON", () => {
+  expect(parseYAML({ rawContent: "\uFEFFflat:\n- a" })).toEqual({ flat: ["a"] });
+  expect(parseJSON({ rawContent: "\uFEFF{\"flat\":[\"a\"]}" })).toEqual({ flat: ["a"] });
+});
+
+test("skips an initial YAML document marker before a root array", () => {
+  expect(parseYAML({ rawContent: "---\n- a\n- b" })).toEqual(["a", "b"]);
+});
+
+test.each([
+  ["deeper item", "t:\n  - a\n   - b\n  - c", ["a", "b", "c"]],
+  ["anchor", "t: &x\n  - a\n  - b", ["a", "b"]],
+  ["nested marker", "t:\n  - - a\n    - b\n  - c", ["- a", "b", "c"]],
+  ["nested object arrays", "t:\n  - name: A\n    tags:\n      - a\n      - b\n  - name: B", [{ name: "A", tags: ["a", "b"] }, { name: "B" }]],
+])("reads YAML arrays with %s", (_name, rawContent, t) => {
+  expect(parseYAML({ rawContent })).toEqual({ t });
+});
+
+test("S1 decodes quoted YAML keys and scalars in every position", () => {
+  const rawContent = String.raw`"a # b: c": "\"\\\/\n\t\r\0\u0041\x42" # comment
+single: 'it''s \n # :'
+items:
+  - "007"
+  - 'true'
+  - ""
+  - "nested:key": 'value: #'
+inline: ["007", 'true', "", ' it''s ', "x # y: z", say "hi", "open]
+plain: say "hi"
+unfinished: "open
+number: 007
+boolean: true
+empty:`;
+  expect(parseYAML({ rawContent })).toEqual({
+    "a # b: c": "\"\\/\n\t\r\0AB",
+    single: "it's \\n # :",
+    items: ["007", "true", "", { "nested:key": "value: #" }],
+    inline: ["007", "true", "", " it's ", "x # y: z", 'say "hi"', '"open'],
+    plain: 'say "hi"',
+    unfinished: '"open',
+    number: 7,
+    boolean: true,
+    empty: undefined,
+  });
+});
+
+test("S1 decodes quoted front matter without interpreting quoted types", () => {
+  const rawContent = '---\n"a b": "true" # comment\ntags: ["", "a  b",\n  "c  d"]\n---\nbody';
+  expect(parseFrontMatter({ rawContent })).toEqual({ "a b": "true", tags: ["", "a  b", "c  d"] });
+});
+
+test("S1 decodes inline arrays used as block list items", () => {
+  expect(parseYAML({ rawContent: '- ["x: y # z", ""] # comment' })).toEqual([["x: y # z", ""]]);
+});
+
+test("S1 keeps a quoted __proto__ key as an own property", () => {
+  expect(parseYAML({ rawContent: '"__proto__": "value"' })).toEqual({ ["__proto__"]: "value" });
+  expect(parseYAML({ rawContent: '- name: test\n  "__proto__": "value"' }))
+    .toEqual([{ name: "test", ["__proto__"]: "value" }]);
+});
+
+test("keeps all sequence items after a less-indented mapping key", () => {
+  expect(parseYAML({ rawContent: "-  name: a\n  v: 1\n- name: b\n  v: 2\n" }))
+    .toEqual([{ name: "a", v: 1 }, { name: "b", v: 2 }]);
 });

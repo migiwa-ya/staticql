@@ -9,15 +9,19 @@ import { parseYAML } from "./yaml.js";
  * @returns An object containing parsed frontmatter fields and the remaining Markdown body as `content`.
  */
 export function parseFrontMatter({ rawContent }: { rawContent: string }) {
-  const frontmatterMatch = rawContent.match(/^---\s*\n([\s\S]*?)\n---\s*\n?/);
-  let attributes: Record<string, any> = {};
+  const opening = rawContent.match(/^\uFEFF?---\s*\n/);
+  if (!opening) return {};
 
-  if (frontmatterMatch) {
-    const parsed = parseYAML({ rawContent: frontmatterMatch[1] });
+  const afterOpening = rawContent.slice(opening[0].length);
+  if (/^---[^\S\n]*(?:\n|$)/.test(afterOpening)) return {};
 
-    // If the frontmatter is an array, use the first item as attributes
-    attributes = Array.isArray(parsed) ? parsed[0] : parsed;
-  }
+  const closing = /\r?\n---/.exec(afterOpening);
+  if (!closing) return {};
+
+  const parsed = parseYAML({ rawContent: afterOpening.slice(0, closing.index) });
+
+  // If the frontmatter is an array, use the first item as attributes.
+  const attributes = Array.isArray(parsed) ? parsed[0] : parsed;
 
   return attributes;
 }
