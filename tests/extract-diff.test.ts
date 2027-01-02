@@ -501,7 +501,7 @@ test("emits callback-free custom fields on both sides when either side has a val
   }]);
 });
 
-test("updates a callback-free custom index from the article when diff fields omit it", async () => {
+test("keeps previous custom index rows alongside the article when diff fields omit it", async () => {
   const root = await mkdtemp(join(tmpdir(), "staticql-custom-field-"));
   try {
     const repository = new FsRepository(root);
@@ -513,7 +513,7 @@ test("updates a callback-free custom index from the article when diff fields omi
     await repository.writeFile("p/a.json", '{"title":"New"}');
     await sql.getIndexer().updateIndexesForFiles([{ status: "M", source: "pages", slug: "a", fields: { slug: "a" } }]);
     expect((await sql.from<SourceRecord, "title">("pages").where("title", "eq", "New").exec()).data).toMatchObject([{ slug: "a", title: "New" }]);
-    expect((await sql.from<SourceRecord, "title">("pages").where("title", "eq", "Old").exec()).data).toEqual([]);
+    expect((await sql.from<SourceRecord, "title">("pages").where("title", "eq", "Old").exec()).data.map((record) => record.slug)).toEqual(["a"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -116,7 +116,8 @@ export class StaticQL {
     const sourceLoader = new SourceLoader<SourceRecord>(
       this.repository,
       this.sourceConfigResolver,
-      this.validator
+      this.validator,
+      this.logger
     );
 
     return new Indexer(

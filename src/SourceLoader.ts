@@ -6,24 +6,28 @@ import {
   SourceConfigResolver as Resolver,
   SourceRecord,
 } from "./SourceConfigResolver.js";
+import type { LoggerProvider } from "./logger/LoggerProvider.js";
 import { InMemoryCacheProvider } from "./cache/InMemoryCacheProvider.js";
 
 /**
  * Responsible for loading and validating content from static sources.
  */
 export class SourceLoader<T extends SourceRecord> {
+  private warnedArraySources = new Set<string>();
   private cache: InMemoryCacheProvider;
 
   constructor(
     private repository: StorageRepository,
     private resolver: Resolver,
-    private validator: Validator
+    private validator: Validator,
+    private logger?: LoggerProvider
   ) {
     this.cache = new InMemoryCacheProvider();
   }
 
   async clearCache(): Promise<void> {
     await this.cache.clear();
+    this.warnedArraySources.clear();
   }
 
   /**
@@ -34,15 +38,45 @@ export class SourceLoader<T extends SourceRecord> {
    */
   async loadBySourceName(sourceName: string): Promise<T[]> {
     const rsc = this.resolver.resolveOne(sourceName);
-    const repository = this.repository.forSource?.(sourceName) ?? this.repository;
-    const filePaths = await repository.listFiles(rsc.pattern);
-    const data: any[] = [];
+    const files = await this.readSourceFiles(rsc);
+    return this.collectSourceRecords(rsc, files);
+  }
 
-    for (const filePath of filePaths) {
-      data.push(await this.load(filePath, rsc));
+  async loadArraySourceForUpdate(rsc: RSC): Promise<T[] | undefined> {
+    if (!rsc.pattern.includes("*") || (rsc.type !== "json" && rsc.type !== "yaml")) return;
+    const files = await this.readSourceFiles(rsc, true);
+    if (files.some(({ parsed }) => Array.isArray(parsed))) {
+      return this.collectSourceRecords(rsc, files);
     }
+  }
 
-    return data.flat();
+  private async readSourceFiles(rsc: RSC, optionalListing = false) {
+    const repository = this.repository.forSource?.(rsc.name) ?? this.repository;
+    let paths: string[];
+    try {
+      paths = await repository.listFiles(rsc.pattern);
+    } catch (error) {
+      if (optionalListing) return [];
+      throw error;
+    }
+    const files = [];
+    for (const path of paths) files.push({ path, parsed: await this.readSourceFile(path, rsc) });
+    return files;
+  }
+
+  private collectSourceRecords(rsc: RSC, files: Awaited<ReturnType<SourceLoader<T>["readSourceFiles"]>>): T[] {
+    const skipArrays = rsc.pattern.includes("*") && !Array.isArray(files[0]?.parsed);
+    return files.flatMap(({ path, parsed }) => {
+      if (skipArrays && Array.isArray(parsed)) {
+        if (!this.warnedArraySources.has(rsc.name)) {
+          this.logger?.warn?.(`[SourceLoader] Skipping array files in source "${rsc.name}": first file is a single record`);
+          this.warnedArraySources.add(rsc.name);
+        }
+        return [];
+      }
+      const records = this.validateSourceFile(parsed, path, rsc);
+      return Array.isArray(records) ? records : [records];
+    });
   }
 
   /**
@@ -53,6 +87,10 @@ export class SourceLoader<T extends SourceRecord> {
    * @returns Parsed and validated content.
    */
   async load(filePath: string, rsc: RSC) {
+    return this.validateSourceFile(await this.readSourceFile(filePath, rsc), filePath, rsc);
+  }
+
+  private async readSourceFile(filePath: string, rsc: RSC) {
     let rawContent: string;
 
     try {
@@ -62,7 +100,10 @@ export class SourceLoader<T extends SourceRecord> {
       throw new Error(`Target Source [${filePath}] is not found.`);
     }
 
-    const parsed = await parseByType(rsc.type, { rawContent });
+    return parseByType(rsc.type, { rawContent });
+  }
+
+  private validateSourceFile(parsed: any, filePath: string, rsc: RSC) {
     let validated = [];
 
     if (Array.isArray(parsed)) {

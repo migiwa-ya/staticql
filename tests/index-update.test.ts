@@ -363,14 +363,15 @@ it("A9 cancels list iteration and preserves a JSON error if cancellation fails",
   expect(cancelJson).toHaveBeenCalledOnce();
 });
 
-it("A10 flattens mixed object and array files with the object listed first", async () => {
+it("A10 skips array files with the object listed first", async () => {
   const { repository, sql } = fixture();
   await repository.writeFile("s/one.json", '{"name":"a"}');
   await repository.writeFile("s/group.json", '[{"slug":"two","name":"ab"}]');
   vi.spyOn(repository, "listFiles").mockResolvedValue(["s/one.json", "s/group.json"]);
   const indexer = sql.getIndexer();
   await indexer.save();
-  expect(await indexer.findExactIndexLines("s", "name", "ab")).toHaveLength(1);
+  expect(await indexer.findExactIndexLines("s", "name", "ab")).toHaveLength(0);
+  expect(await indexer.findExactIndexLines("s", "name", "a")).toHaveLength(1);
 });
 
 it("updates a numeric YAML slug with a custom index", async () => {
@@ -537,7 +538,7 @@ it.each(["propagated", "M", "A", "D"] as const)(
     } };
     const { root, repository } = fixture(settings);
     const sql = defineStaticQL(settings)({ repository, options: { logger: { warn, debug: vi.fn(), info: vi.fn(), error: vi.fn() } } });
-    const custom = { "s.k": (row: { code: string }) => row.code };
+    const custom = { "s.k": (row: { code: string | string[] }) => row.code };
     for (const slug of ["one", "two"]) {
       await repository.writeFile(`s/${slug}.json`, '{"name":"old","target":"a","code":"keep"}');
     }
@@ -551,11 +552,11 @@ it.each(["propagated", "M", "A", "D"] as const)(
       await repository.removeFile("s/one.json");
       await sql.getIndexer().updateIndexesForFiles([{ status: "D", source: "s", slug: "one" }]);
     } else {
-      const code = change === "A" ? "fresh" : "keep";
+      const code = change === "A" ? ["fresh", "keep"] : "keep";
       await repository.writeFile("s/one.json", JSON.stringify({ name: "new", target: "a", code }));
       await repository.writeFile("s/two.json", '{"name":"new","target":"a","code":"keep"}');
       await sql.getIndexer().updateIndexesForFiles([
-        { status: change, source: "s", slug: "one", ...(change === "A" ? { fields: { k: code } } : {}) },
+        { status: change, source: "s", slug: "one", ...(change === "A" ? { fields: { k: "fresh" } } : {}) },
         { status: "M", source: "s", slug: "two", ...(change === "A" ? { fields: { k: "keep" } } : {}) },
       ]);
     }
@@ -563,8 +564,9 @@ it.each(["propagated", "M", "A", "D"] as const)(
     fs.rmSync(path.join(root, "index"), { recursive: true });
     await sql.saveIndexes(custom);
     expect(incremental).toEqual(snapshot(root));
-    expect(warn).toHaveBeenCalledTimes(change === "M" ? 1 : 0);
-    if (change === "M") expect(warn.mock.calls[0].join(" ")).toMatch(/s\.k.*no callback/i);
+    const warns = change === "M" || change === "A";
+    expect(warn).toHaveBeenCalledTimes(warns ? 1 : 0);
+    if (warns) expect(warn.mock.calls[0].join(" ")).toMatch(/s\.k.*no callback/i);
   }
 );
 
@@ -724,4 +726,78 @@ it("X4-5 matches a full build after D and A share depth-two index files", async 
   ]);
 
   await expectFull(root, sql);
+});
+
+it("Y9 reads only the changed article among 2,000 articles", async () => {
+  const { repository: articles } = fixture();
+  const { repository } = fixture();
+  const sql = defineStaticQL(config)({
+    repository: new MultiRepository(repository, { s: articles }),
+  });
+  const changed = "s/1000.json";
+  for (let i = 0; i < 2_000; i++) {
+    await articles.writeFile(`s/${i}.json`, '{"name":"old"}');
+  }
+  await sql.saveIndexes();
+  await articles.writeFile(changed, '{"name":"new"}');
+
+  const read = vi.spyOn(articles, "readFile");
+  const open = vi.spyOn(articles, "openFileStream");
+  const list = vi.spyOn(articles, "listFiles");
+  const exists = vi.spyOn(articles, "exists");
+  const indexer = sql.getIndexer();
+  await indexer.updateIndexesForFiles([{ status: "M", source: "s", slug: "1000" }]);
+
+  const reads = [...read.mock.calls, ...open.mock.calls].map(([file]) => file);
+  expect.soft(reads).toHaveLength(1);
+  expect(reads[0]).toBe(changed);
+  expect.soft(list).not.toHaveBeenCalled();
+  expect.soft(exists).toHaveBeenCalledExactlyOnceWith(changed);
+  expect(await indexer.findExactIndexLines("s", "name", "new"))
+    .toMatchObject([{ ref: { "1000": expect.anything() } }]);
+});
+
+it.each(["M", "D"] as const)("Y9 skips unchanged malformed JSON on %s", async (status) => {
+  const { repository, sql } = fixture();
+  await repository.writeFile("s/a.json", '{"name":"old"}');
+  await repository.writeFile("s/b.json", '{"name":"keep"}');
+  await sql.saveIndexes();
+  await repository.writeFile("s/b.json", "{");
+  if (status === "M") await repository.writeFile("s/a.json", '{"name":"new"}');
+  else await repository.removeFile("s/a.json");
+
+  const list = vi.spyOn(repository, "listFiles");
+  const exists = vi.spyOn(repository, "exists");
+  const read = vi.spyOn(repository, "readFile");
+  const indexer = sql.getIndexer();
+  await indexer.updateIndexesForFiles([{ status, source: "s", slug: "a" }]);
+
+  expect(list).not.toHaveBeenCalledWith("s/*.json");
+  expect(exists.mock.calls.filter(([file]) => file.startsWith("s/")))
+    .toEqual(status === "M" ? [["s/a.json"]] : []);
+  expect(read.mock.calls.filter(([file]) => file.startsWith("s/")))
+    .toEqual(status === "M" ? [["s/a.json"]] : []);
+  expect(await indexer.findExactIndexLines("s", "name", "old")).toHaveLength(0);
+  expect(await indexer.findExactIndexLines("s", "name", "keep")).toHaveLength(1);
+  expect(await indexer.findExactIndexLines("s", "name", "new")).toHaveLength(status === "M" ? 1 : 0);
+});
+
+it("Y9 uses the normal file read when the source existence probe throws", async () => {
+  const { repository, sql } = fixture();
+  await repository.writeFile("s/a.json", '{"name":"old"}');
+  await sql.saveIndexes();
+  await repository.writeFile("s/a.json", '{"name":"new"}');
+
+  const exists = repository.exists.bind(repository);
+  const probe = vi.spyOn(repository, "exists").mockImplementation(async (file) => {
+    if (file === "s/a.json") throw new Error("existence unavailable");
+    return exists(file);
+  });
+  const list = vi.spyOn(repository, "listFiles");
+  const indexer = sql.getIndexer();
+  await indexer.updateIndexesForFiles([{ status: "M", source: "s", slug: "a" }]);
+
+  expect(probe).toHaveBeenCalledWith("s/a.json");
+  expect(list).not.toHaveBeenCalledWith("s/*.json");
+  expect(await indexer.findExactIndexLines("s", "name", "new")).toHaveLength(1);
 });

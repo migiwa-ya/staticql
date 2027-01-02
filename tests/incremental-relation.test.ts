@@ -1508,9 +1508,9 @@ it.each([
   { label: "omitted fields", status: "M", fields: undefined, raw: ["base"], expected: ["alias", "base"], warnings: 1 },
   { label: "existing A", status: "A", fields: { tags: ["base"] }, raw: ["base"], expected: ["alias", "base"], warnings: 1 },
   { label: "omitted old field", status: "M", fields: { tags: ["base"] }, raw: ["base"], expected: ["alias", "base"], warnings: 1 },
-  { label: "new raw value", status: "M", fields: undefined, raw: ["new"], expected: ["new"], warnings: 1 },
+  { label: "new raw value", status: "M", fields: undefined, raw: ["new"], expected: ["alias", "base", "new"], warnings: 1 },
   { label: "empty raw values", status: "M", fields: { tags: [] }, raw: [], expected: ["alias", "base"], warnings: 1 },
-  { label: "callback fields", status: "M", fields: { tags: ["computed"] }, raw: ["base"], expected: ["computed"], warnings: 0 },
+  { label: "callback fields without old values", status: "M", fields: { tags: ["computed"] }, raw: ["base"], expected: ["alias", "base", "computed"], warnings: 1 },
 ] as const)("updates a callback-free custom index with $label", async ({ status, fields, raw, expected, warnings }) => {
   const config: StaticQLConfig = { sources: {
     pages: { type: "json", pattern: "pages/*.json", schema: {}, customIndex: { tags: {} } },
