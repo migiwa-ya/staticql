@@ -1,6 +1,7 @@
 import { CacheProvider } from "../cache/CacheProvider.js";
 import { SourceConfigResolver as Resolver } from "../SourceConfigResolver.js";
 import type { StorageRepository } from "./StorageRepository.js";
+import { fileReadRoutes, fileReadTarget } from "./fileReadRoutes.js";
 
 /**
  * CachedRepository: wraps any StorageRepository with a CacheProvider layer.
@@ -32,11 +33,14 @@ export class CachedRepository implements StorageRepository {
   };
   private readonly sourceViews = new WeakMap<StorageRepository, CachedRepository>();
   private scope = "";
+  private unscopedInner?: StorageRepository;
 
   constructor(
     private readonly inner: StorageRepository,
     private readonly cache: CacheProvider
-  ) {}
+  ) {
+    fileReadRoutes.set(this, () => inner);
+  }
 
   forSource(sourceName: string): CachedRepository {
     const inner = this.inner.forSource?.(sourceName) ?? this.inner;
@@ -47,9 +51,19 @@ export class CachedRepository implements StorageRepository {
       view = new CachedRepository(inner, this.cache);
       view.state = this.state;
       view.scope = `source:${JSON.stringify(sourceName)}:`;
+      view.unscopedInner = this.unscopedInner ?? this.inner;
       this.sourceViews.set(inner, view);
     }
     return view;
+  }
+
+  private fileKey(gen: number, path: string): string {
+    let scope = this.scope;
+    if (this.unscopedInner) {
+      const target = fileReadTarget(this.inner, path);
+      if (target && target === fileReadTarget(this.unscopedInner, path)) scope = "";
+    }
+    return `${scope}file:${gen}:${path}`;
   }
 
   private async ready(): Promise<number> {
@@ -102,7 +116,7 @@ export class CachedRepository implements StorageRepository {
 
   async readFile(path: string): Promise<string> {
     const gen = await this.ready();
-    const cacheKey = `${this.scope}file:${gen}:${path}`;
+    const cacheKey = this.fileKey(gen, path);
 
     const cached = await this.cache.get<string>(cacheKey);
     if (cached !== undefined) return cached;
@@ -114,7 +128,7 @@ export class CachedRepository implements StorageRepository {
 
   async openFileStream(path: string): Promise<ReadableStream> {
     const gen = await this.ready();
-    const cacheKey = `${this.scope}file:${gen}:${path}`;
+    const cacheKey = this.fileKey(gen, path);
 
     const cached = await this.cache.get<string>(cacheKey);
     let content: string;
@@ -137,7 +151,7 @@ export class CachedRepository implements StorageRepository {
 
   async exists(path: string): Promise<boolean> {
     const gen = await this.ready();
-    const cacheKey = `${this.scope}file:${gen}:${path}`;
+    const cacheKey = this.fileKey(gen, path);
 
     // If content is already cached, we know it exists
     if (await this.cache.has(cacheKey)) {

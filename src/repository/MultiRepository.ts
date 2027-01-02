@@ -1,6 +1,7 @@
 import { INDEX_PREFIX } from "../constants.js";
 import { StorageRepository } from "./StorageRepository.js";
 import { SourceConfigResolver } from "../SourceConfigResolver.js";
+import { fileReadRoutes } from "./fileReadRoutes.js";
 
 function isIndexPath(path: string): boolean {
   return path.startsWith(INDEX_PREFIX + "/") && (path.endsWith(".jsonl") || path.endsWith(".jsonl.gz"));
@@ -25,6 +26,7 @@ export class MultiRepository implements StorageRepository {
     this.defaultRepository = defaultRepository;
     this.sourceRepositories = sourceRepositories;
     this.writeRepository = writeRepository ?? defaultRepository!;
+    fileReadRoutes.set(this, (path) => this.findReadRepositoryForPath(path));
   }
 
   setResolver(resolver: SourceConfigResolver): void {
@@ -67,7 +69,7 @@ export class MultiRepository implements StorageRepository {
     throw new Error(`MultiRepository: no repository found for pattern: ${pattern}`);
   }
 
-  private getReadRepositoryForPath(path: string): StorageRepository {
+  private findReadRepositoryForPath(path: string): StorageRepository | undefined {
     if (!isIndexPath(path) && this.resolver && this.sourceRepositories) {
       const sources = this.resolver.resolveAll();
       const match = sources.find(({ pattern }) => SourceConfigResolver.patternTest(pattern, path))
@@ -76,9 +78,12 @@ export class MultiRepository implements StorageRepository {
         ? this.sourceRepositories[match.name] : undefined;
       if (repo) return repo;
     }
-    if (this.defaultRepository) {
-      return this.defaultRepository;
-    }
+    return this.defaultRepository;
+  }
+
+  private getReadRepositoryForPath(path: string): StorageRepository {
+    const repo = this.findReadRepositoryForPath(path);
+    if (repo) return repo;
     throw new Error(`MultiRepository: no repository found for path: ${path}`);
   }
 
@@ -110,6 +115,7 @@ export class MultiRepository implements StorageRepository {
         removeDir: (path) => this.removeDir(path),
         setResolver: (resolver) => this.setResolver(resolver),
       };
+      fileReadRoutes.set(view, (path) => isIndexPath(path) ? this : selected);
       views.set(fallback, view);
     }
     return view;

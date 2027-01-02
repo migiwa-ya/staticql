@@ -6,6 +6,13 @@ import { CachedRepository } from "../src/repository/CachedRepository.js";
 import { InMemoryCacheProvider } from "../src/cache/InMemoryCacheProvider.js";
 import type { CacheProvider } from "../src/cache/CacheProvider.js";
 import { FsRepository } from "../src/repository/FsRepository.js";
+import { FetchRepository } from "../src/repository/FetchRepository.js";
+import { MultiRepository } from "../src/repository/MultiRepository.js";
+import { ScriptRepository } from "../src/repository/ScriptRepository.js";
+import { defineStaticQL } from "../src/index.js";
+import { prefetch } from "../src/prefetch.js";
+import { SourceConfigResolver, type SourceRecord } from "../src/SourceConfigResolver.js";
+import type { StorageRepository } from "../src/repository/StorageRepository.js";
 
 function createMockRepo(files: Record<string, string>) {
   return {
@@ -21,6 +28,132 @@ function createMockRepo(files: Record<string, string>) {
     removeDir: vi.fn(async () => {}),
   };
 }
+
+describe("prefetched source files", () => {
+  const article = "content/a.md";
+  const markdown = "---\ntitle: Alpha\n---\n";
+  const posts = { type: "markdown", pattern: "content/*.md", schema: {}, index: { title: {} } };
+  const config = { sources: { posts } };
+  const wrap = (repo: StorageRepository) => new CachedRepository(repo, new InMemoryCacheProvider());
+  const layouts = [
+    {
+      name: "Cached(Fetch)",
+      repository: () => wrap(new FetchRepository("/default/")),
+    },
+    {
+      name: "Cached(Multi(default=Fetch, posts=Fetch))",
+      repository: () => wrap(new MultiRepository(new FetchRepository("/default/"), {
+        posts: new FetchRepository("/posts/"),
+      })),
+    },
+    {
+      name: "Multi(posts=Cached(Fetch))",
+      repository: () => new MultiRepository(wrap(new FetchRepository("/default/")), {
+        posts: wrap(new FetchRepository("/posts/")),
+      }),
+    },
+  ];
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  describe.each(layouts)("$name", ({ repository: makeRepository }) => {
+    test.each(["find", "where"])("%s works offline after prefetch", async (operation) => {
+      const files = { [article]: markdown } as Record<string, string>;
+      const generator = {
+        ...createMockRepo(files),
+        async writeFile(path: string, data: Uint8Array | string) {
+          files[path] = typeof data === "string" ? data : new TextDecoder().decode(data);
+        },
+      };
+      await defineStaticQL(config)({ repository: generator }).saveIndexes();
+      files["index/posts.title/0041/_prefixes.jsonl"] = "";
+
+      const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+        const path = url.replace(/^\/(default|posts)\//, "");
+        const content = files[path];
+        return new Response(init?.method === "HEAD" ? null : content, { status: content === undefined ? 404 : 200 });
+      });
+      vi.stubGlobal("fetch", fetch);
+      const repository = makeRepository();
+      const sql = defineStaticQL(config)({ repository });
+      await prefetch(repository, Object.keys(files));
+
+      fetch.mockClear().mockImplementation(async (url) => { throw new Error(`offline: ${url}`); });
+      const query = sql.from<SourceRecord, "title">("posts");
+      if (operation === "find") {
+        await expect(query.find("a")).resolves.toMatchObject({ slug: "a", title: "Alpha" });
+      } else {
+        const result = await query.where("title", "eq", "Alpha").exec();
+        expect(result.data).toMatchObject([{ slug: "a", title: "Alpha" }]);
+      }
+      expect(fetch).not.toHaveBeenCalled();
+    });
+  });
+
+  test("Script views reuse prefetched content for exists and streams", async () => {
+    const script = new ScriptRepository("file:///mock/");
+    const read = vi.spyOn(script, "readFile").mockResolvedValue(markdown);
+    vi.spyOn(script, "exists").mockRejectedValue(new Error("offline"));
+    const repository = wrap(script);
+    await prefetch(repository, [article]);
+    read.mockRejectedValue(new Error("offline"));
+
+    const view = repository.forSource("posts");
+    await expect(view.exists(article)).resolves.toBe(true);
+    expect(await new Response(await view.openFileStream(article)).text()).toBe(markdown);
+  });
+
+  test("nested views share the matching path and index but isolate overlapping sources", async () => {
+    const index = "index/posts.slug/_index.jsonl";
+    const first = createMockRepo({ [article]: "first", [index]: "index" });
+    const second = createMockRepo({ [article]: "second" });
+    const nested = wrap(new MultiRepository(first, { posts: first, other: second }));
+    const repository = wrap(new MultiRepository(nested));
+    repository.setResolver(new SourceConfigResolver({ posts, other: { ...posts } }));
+    await prefetch(repository, [article, index]);
+    first.readFile.mockRejectedValue(new Error("offline"));
+    first.exists.mockRejectedValue(new Error("offline"));
+
+    const matching = repository.forSource("posts");
+    const overlapping = repository.forSource("other");
+    await expect(overlapping.readFile(article)).resolves.toBe("second");
+    await expect(matching.exists(article)).resolves.toBe(true);
+    await expect(matching.readFile(article)).resolves.toBe("first");
+    expect(await new Response(await matching.openFileStream(article)).text()).toBe("first");
+    await expect(overlapping.readFile(index)).resolves.toBe("index");
+    await expect(repository.readFile(article)).resolves.toBe("first");
+  });
+
+  test("a write through a view invalidates the base and every source view", async () => {
+    const files = { [article]: "old" };
+    const inner = new FetchRepository("/");
+    const read = vi.spyOn(inner, "readFile").mockImplementation(async () => files[article]);
+    vi.spyOn(inner, "writeFile").mockImplementation(async () => { files[article] = "new"; });
+    const repository = wrap(inner);
+    const views = [repository.forSource("posts"), repository.forSource("other")];
+    for (const repo of [repository, ...views]) await expect(repo.readFile(article)).resolves.toBe("old");
+
+    await views[0].writeFile(article, "new");
+    await prefetch(repository, [article]);
+    read.mockRejectedValue(new Error("offline"));
+    for (const view of views) await expect(view.readFile(article)).resolves.toBe("new");
+  });
+
+  test("custom source views keep their own cached content", async () => {
+    const source = createMockRepo({ [article]: "source" });
+    const repository = wrap({
+      ...createMockRepo({ [article]: "base" }),
+      forSource: () => source,
+    });
+    await prefetch(repository, [article]);
+    const view = repository.forSource("posts");
+    await expect(view.readFile(article)).resolves.toBe("source");
+    await expect(repository.readFile(article)).resolves.toBe("base");
+  });
+});
 
 describe("CachedRepository", () => {
   describe("readFile", () => {

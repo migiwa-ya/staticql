@@ -4,6 +4,7 @@ import { joinPath, toI, toP } from "../utils/path.js";
 import type { StorageRepository } from "./StorageRepository.js";
 import { encodePath } from "./encodePath.js";
 import { isNotFoundError, NotFoundError } from "./errors.js";
+import { fileReadRoutes } from "./fileReadRoutes.js";
 
 /**
  * FetchRepository: A browser-compatible StorageRepository implementation.
@@ -94,6 +95,7 @@ export class FetchRepository implements StorageRepository {
         removeDir: this.removeDir.bind(this),
         setResolver: this.setResolver.bind(this),
       };
+      fileReadRoutes.set(view, () => this);
       this.sourceViews.set(sourceName, view);
     }
     return view;
