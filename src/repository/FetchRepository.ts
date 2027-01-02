@@ -2,6 +2,7 @@ import { SourceConfigResolver as Resolver } from "../SourceConfigResolver.js";
 import { parsePrefixDict } from "../utils/normalize.js";
 import { joinPath, toI, toP } from "../utils/path.js";
 import type { StorageRepository } from "./StorageRepository.js";
+import { encodePath } from "./encodePath.js";
 import { isNotFoundError, NotFoundError } from "./errors.js";
 
 /**
@@ -43,7 +44,7 @@ export class FetchRepository implements StorageRepository {
    * @throws If fetch fails or response is not OK.
    */
   async readFile(path: string): Promise<string> {
-    const url = this.baseUrl + path.replace(/^\/+/, "");
+    const url = this.baseUrl + encodePath(path.replace(/^\/+/, ""));
 
     if (this.preferGzip) {
       try {
@@ -71,7 +72,7 @@ export class FetchRepository implements StorageRepository {
    * @throws On other HTTP responses or network failures.
    */
   async exists(path: string): Promise<boolean> {
-    const url = this.baseUrl + path.replace(/^\/+/, "");
+    const url = this.baseUrl + encodePath(path.replace(/^\/+/, ""));
     const res = await fetch(url, { method: "HEAD" });
     if (res.status === 404) return false;
     this.checkResponse(res, path, url);
@@ -105,7 +106,7 @@ export class FetchRepository implements StorageRepository {
       paths = slugs.map((slug) => rsc.pattern.replace("*", slug));
     }
 
-    return paths;
+    return [...new Set(paths)];
   }
 
   /**
@@ -137,9 +138,7 @@ export class FetchRepository implements StorageRepository {
    * @throws If the fetch fails or the response is not OK.
    */
   private async fetchIndexFile(indexPath: string): Promise<string[]> {
-    const url = indexPath.startsWith("/")
-      ? this.baseUrl + indexPath.replace(/^\/+/, "")
-      : this.baseUrl + indexPath;
+    const url = this.baseUrl + encodePath(indexPath.replace(/^\/+/, ""));
 
     const res = await fetch(url);
     this.checkResponse(res, indexPath, url);
@@ -153,9 +152,10 @@ export class FetchRepository implements StorageRepository {
    * @returns Promise that resolves to a ReadableStream for the file contents
    */
   async openFileStream(path: string): Promise<ReadableStream> {
+    const url = this.baseUrl + encodePath(path.replace(/^\/+/, ""));
     if (this.preferGzip) {
       try {
-        const gzRes = await fetch(`${this.baseUrl}${path}.gz`);
+        const gzRes = await fetch(url + ".gz");
         if (gzRes.ok) {
           const ds = new DecompressionStream("gzip");
           return gzRes.body!.pipeThrough(ds);
@@ -165,7 +165,6 @@ export class FetchRepository implements StorageRepository {
       }
     }
 
-    const url = `${this.baseUrl}${path}`;
     const res = await fetch(url);
     this.checkResponse(res, path, url);
     return res.body!;
@@ -178,7 +177,7 @@ export class FetchRepository implements StorageRepository {
     const results = [];
 
     const indexPath = toI(dir);
-    const indexUrl = toI(this.baseUrl, dir);
+    const indexUrl = this.baseUrl + encodePath(indexPath);
     const indexRes = await fetch(indexUrl);
     let indexExists = true;
     try {
@@ -200,7 +199,7 @@ export class FetchRepository implements StorageRepository {
     }
 
     const prefixesPath = toP(dir);
-    const prefixesUrl = toP(this.baseUrl, dir);
+    const prefixesUrl = this.baseUrl + encodePath(prefixesPath);
     const prefixesRes = await fetch(prefixesUrl);
     let prefixesExist = true;
     try {

@@ -1,0 +1,113 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { SourceConfigResolver as Resolver } from "../src/SourceConfigResolver.js";
+import { FsRepository } from "../src/repository/FsRepository.js";
+import { MultiRepository } from "../src/repository/MultiRepository.js";
+import { R2Repository, type R2Bucket } from "../src/repository/R2Repository.js";
+
+function bucketWithKeys(keys: string[]): R2Bucket & { keys: string[] } {
+  return {
+    keys,
+    async put(key) { keys.push(key); },
+    async get(key) { return keys.includes(key) ? {
+      body: new Response(key).body!,
+      async text() { return key; },
+      async arrayBuffer() { return new ArrayBuffer(0); },
+    } : null; },
+    async delete(key) {
+      const index = keys.indexOf(key);
+      if (index !== -1) keys.splice(index, 1);
+    },
+    async list({ prefix = "", cursor } = {}) {
+      const matching = keys.filter((key) => key.startsWith(prefix)).sort();
+      const start = cursor ? Number(cursor) : 0;
+      const end = start + 1000;
+      return {
+        objects: matching.slice(start, end).map((key) => ({ key })),
+        truncated: end < matching.length,
+        cursor: String(end),
+      };
+    },
+  };
+}
+
+it("lists via the repository configured for the source name", async () => {
+  const fallback = new R2Repository(bucketWithKeys(["p/fallback.md"]));
+  const articles = new R2Repository(bucketWithKeys(["p/selected.md"]));
+  const multi = new MultiRepository(fallback, { articles });
+  multi.setResolver(new Resolver({ articles: { type: "markdown", pattern: "p/*.md", schema: {} } }));
+  await expect(multi.listFiles("p/*.md")).resolves.toEqual(["p/selected.md"]);
+});
+
+it("lists and reads R2 keys inside the configured prefix", async () => {
+  const bucket = bucketWithKeys(["wiki/p/in.md", "p/out.md", "wiki2/p/neighbor.md"]);
+  const repository = new R2Repository(bucket, "wiki");
+  await repository.writeFile("p/new.md", "new");
+  const paths = await repository.listFiles("p/");
+  expect(paths).toEqual(["p/in.md", "p/new.md"]);
+  await expect(repository.readFile(paths[0])).resolves.toBe("wiki/p/in.md");
+});
+
+it("lists R2 keys beyond the first page", async () => {
+  const keys = Array.from({ length: 1002 }, (_, index) => `p/${index}.md`);
+  await expect(new R2Repository(bucketWithKeys(keys)).listFiles("p/")).resolves.toEqual([...keys].sort());
+});
+
+it("removes all R2 directory pages without touching neighbors", async () => {
+  const neighbors = ["wiki/dir", "wiki/dir2/a.md", "dir/out.md"];
+  const bucket = bucketWithKeys([...neighbors, ...Array.from({ length: 1002 }, (_, index) => `wiki/dir/${index}.md`)]);
+  await new R2Repository(bucket, "wiki").removeDir("dir/");
+  expect(bucket.keys).toEqual(neighbors);
+});
+
+it.each(["", "/"])("rejects R2 bucket-wide removal for %j", async (path) => {
+  const bucket = bucketWithKeys(["p/a.md"]);
+  await expect(new R2Repository(bucket).removeDir(path)).rejects.toThrow();
+  expect(bucket.keys).toEqual(["p/a.md"]);
+});
+
+it.each([
+  ["p/**/*.md", ["foo", "a--foo", "日 本.v2"], ["p/foo.md", "p/a/foo.md", "p/日 本.v2.md"]],
+  ["*.md", ["foo"], ["foo.md"]],
+  ["p/2024-*.md", ["2024-foo", "2023-foo"], ["p/2024-foo.md"]],
+  ["p/*.md", ["sub--b", "sub/b", "", "--a", "a--", "a----b", ".", "..", "a--..--b", "/a", "C:/a", "a\\b", "a\u0085b", "a\nb"], ["p/sub/b.md", "p/sub/b.md"]],
+])("builds and checks slug paths for %s", (pattern, slugs, paths) => {
+  expect(Resolver.getSourcePathsBySlugs(pattern, slugs)).toEqual(paths);
+});
+
+it("removes only the final extension from a slug path", () => {
+  expect(Resolver.getSlugFromPath("p/*.md", "p/a.md.md/b.md.md")).toBe("a.md.md--b.md");
+});
+
+it("matches long paths against multiple wildcards", () => {
+  const slug = "a".repeat(100_000);
+  expect(Resolver.getSourcePathsBySlugs("p/*z*.md", [slug, slug + " z"])).toEqual([`p/${slug} z.md`]);
+});
+
+it.each(["FS", "R2"])("filters and sorts %s glob listings by path", async (kind) => {
+  const keys = ["p/sub/b.md", "p/sub-z.md", "p/2024-a.md", "p/2024-b.txt", "p/memo.txt", "p/.DS_Store", "root.md", "root.txt"];
+  const root = await mkdtemp(join(tmpdir(), "staticql-list-"));
+  try {
+    const repository = kind === "FS" ? new FsRepository(root) : new R2Repository(bucketWithKeys([...keys]));
+    if (kind === "FS") for (const key of keys) await repository.writeFile(key, "");
+    await expect(repository.listFiles("p/*.md")).resolves.toEqual(["p/2024-a.md", "p/sub-z.md", "p/sub/b.md"]);
+    await expect(repository.listFiles("p/2024-*.md")).resolves.toEqual(["p/2024-a.md"]);
+    await expect(repository.listFiles("*.md")).resolves.toEqual(["p/2024-a.md", "p/sub-z.md", "p/sub/b.md", "root.md"]);
+    await expect(repository.listFiles("p/")).resolves.toEqual(keys.filter((key) => key.startsWith("p/")).sort());
+    await expect(repository.listFiles("root.md")).resolves.toEqual(["root.md"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps public glob matching segment-based while slug paths can span directories", () => {
+  expect(Resolver.getSourcePathsBySlugs("p/*.md", ["direct", "sub--nested"])).toEqual([
+    "p/direct.md", "p/sub/nested.md",
+  ]);
+  expect(Resolver.patternTest("p/*.md", "p/direct.md")).toBe(true);
+  expect(Resolver.patternTest("p/*.md", "p/sub/nested.md")).toBe(false);
+  expect(Resolver.patternTest("p/**/*.md", "p/direct.md")).toBe(true);
+  expect(Resolver.patternTest("p/**/*.md", "p/sub/nested.md")).toBe(true);
+});

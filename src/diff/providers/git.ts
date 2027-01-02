@@ -1,29 +1,40 @@
-import { execSync } from "child_process";
+import { execFileSync } from "child_process";
 
 import type { DiffProvider, DiffLine } from "./index.js";
+
+function validateRef(ref: string): void {
+  if (!ref || ref.startsWith("-")) throw new Error("Invalid Git ref: " + ref);
+}
 
 export class GitDiffProvider implements DiffProvider {
   constructor(private baseDir: string) {}
 
+  private runGit(args: string[]): string {
+    return execFileSync("git", args, {
+      encoding: "utf8",
+      cwd: this.baseDir,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+  }
+
   async diffLines(baseRef: string, headRef: string): Promise<DiffLine[]> {
-    const output = execSync(
-      `git fetch origin main && git diff --name-status --diff-filter=ADM --no-renames ${baseRef}..${headRef}`,
-      { encoding: "utf8", cwd: this.baseDir }
-    );
-    return output
-      .trim()
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => {
-        const [status, path] = line.split(/\t/);
-        return { status: status as DiffLine['status'], path };
-      });
+    validateRef(baseRef);
+    validateRef(headRef);
+    this.runGit(["fetch", "origin", "main"]);
+    const output = this.runGit([
+      "diff", "--name-status", "-z", "--diff-filter=ADM", "--no-renames",
+      baseRef + ".." + headRef, "--",
+    ]);
+    const fields = output.split("\0");
+    const lines: DiffLine[] = [];
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      lines.push({ status: fields[i] as DiffLine["status"], path: fields[i + 1] });
+    }
+    return lines;
   }
 
   async gitShow(rev: string, filePath: string): Promise<string> {
-    return execSync(`git show ${rev}:${filePath}`, {
-      encoding: "utf8",
-      cwd: this.baseDir,
-    });
+    validateRef(rev);
+    return this.runGit(["show", rev + ":" + filePath, "--"]);
   }
 }

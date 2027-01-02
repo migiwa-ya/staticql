@@ -1,0 +1,70 @@
+import { execFileSync, execSync } from "child_process";
+import { afterEach, expect, it, vi } from "vitest";
+import { GitDiffProvider, GitHubDiffProvider } from "../src/diff/providers/index.js";
+
+vi.mock("child_process", () => ({ execSync: vi.fn(), execFileSync: vi.fn() }));
+
+afterEach(() => {
+  vi.resetAllMocks();
+  vi.unstubAllGlobals();
+});
+
+it("passes Git arguments directly and rejects invalid refs before running Git", async () => {
+  const provider = new GitDiffProvider(".");
+  const file = "dir/a & b.md";
+  await provider.gitShow("topic/branch", file);
+  expect(execFileSync).toHaveBeenCalledWith("git", ["show", "topic/branch:" + file, "--"], expect.objectContaining({ cwd: "." }));
+  for (const ref of ["", "-flag"]) {
+    await expect(provider.gitShow(ref, file)).rejects.toThrow();
+    await expect(provider.diffLines(ref, "HEAD")).rejects.toThrow();
+    await expect(provider.diffLines("main", ref)).rejects.toThrow();
+  }
+  expect(execSync).not.toHaveBeenCalled();
+  expect(execFileSync).toHaveBeenCalledTimes(1);
+});
+
+it("reads NUL-delimited Git paths and allows output over 1 MB", async () => {
+  const file = "日本語/a\tb\n c.md";
+  const entries = Array.from({ length: 16000 }, (_, index) => ({
+    status: "A", path: `${index}/${file}${"x".repeat(70)}`,
+  }));
+  const diff = entries.map(({ status, path }) => [status, path, ""].join("\0")).join("");
+  const content = "x".repeat(1_200_000);
+  vi.mocked(execSync).mockReturnValue('A\t"\\346\\227\\245.md"\n');
+  vi.mocked(execFileSync).mockImplementation((_cmd, args, options) => {
+    if (!Array.isArray(args) || args[0] === "fetch") return "";
+    const output = args[0] === "show" ? content : diff;
+    const limit = (options as { maxBuffer?: number }).maxBuffer ?? 1024 * 1024;
+    if (Buffer.byteLength(output) > limit) throw new Error("maxBuffer exceeded");
+    return output;
+  });
+  const provider = new GitDiffProvider(".");
+  await expect(provider.diffLines("origin/main", "HEAD")).resolves.toEqual(entries);
+  expect(execFileSync).toHaveBeenNthCalledWith(1, "git", ["fetch", "origin", "main"], expect.anything());
+  expect(execFileSync).toHaveBeenNthCalledWith(2, "git", ["diff", "--name-status", "-z", "--diff-filter=ADM", "--no-renames", "origin/main..HEAD", "--"], expect.anything());
+  await expect(provider.gitShow("HEAD", file)).resolves.toBe(content);
+});
+
+it("maps GitHub rename, copy and change statuses", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ files: [
+    { status: "renamed", previous_filename: "old.md", filename: "new.md" },
+    { status: "copied", filename: "copy.md" },
+    { status: "changed", filename: "change.md" },
+  ] })));
+  await expect(new GitHubDiffProvider({ repo: "org/repo" }).diffLines("main", "HEAD")).resolves.toEqual([
+    { status: "D", path: "old.md" },
+    { status: "A", path: "new.md" },
+    { status: "A", path: "copy.md" },
+    { status: "M", path: "change.md" },
+  ]);
+});
+
+it("encodes GitHub content path segments and ref", async () => {
+  const fetchMock = vi.fn(async () => new Response("content"));
+  vi.stubGlobal("fetch", fetchMock);
+  await new GitHubDiffProvider({ repo: "org/repo" }).gitShow("topic/a&b", "p/日 #%.md");
+  expect(fetchMock).toHaveBeenCalledWith(
+    "https://api.github.com/repos/org/repo/contents/p/%E6%97%A5%20%23%25.md?ref=topic%2Fa%26b",
+    expect.anything()
+  );
+});

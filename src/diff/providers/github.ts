@@ -38,23 +38,34 @@ export class GitHubDiffProvider implements DiffProvider {
     if (!Array.isArray(data.files)) {
       return [];
     }
-    const statusMap: Record<string, DiffLine["status"]> = {
-      added: "A",
-      removed: "D",
-      modified: "M",
-    };
-    return data.files
-      .filter((file: any) =>
-        ["added", "removed", "modified"].includes(file.status)
-      )
-      .map((file: any) => ({
-        status: statusMap[file.status],
-        path: file.filename,
-      }));
+    const lines: DiffLine[] = [];
+    for (const file of data.files) {
+      switch (file.status) {
+        case "renamed":
+          if (typeof file.previous_filename === "string") {
+            lines.push({ status: "D", path: file.previous_filename });
+          }
+          lines.push({ status: "A", path: file.filename });
+          break;
+        case "added":
+        case "copied":
+          lines.push({ status: "A", path: file.filename });
+          break;
+        case "removed":
+          lines.push({ status: "D", path: file.filename });
+          break;
+        case "modified":
+        case "changed":
+          lines.push({ status: "M", path: file.filename });
+          break;
+      }
+    }
+    return lines;
   }
 
   async gitShow(rev: string, filePath: string): Promise<string> {
-    const url = `https://api.github.com/repos/${this.repo}/contents/${filePath}?ref=${rev}`;
+    const encodedPath = filePath.split("/").map(encodeURIComponent).join("/");
+    const url = `https://api.github.com/repos/${this.repo}/contents/${encodedPath}?ref=${encodeURIComponent(rev)}`;
     const headers: Record<string, string> = {
       Accept: "application/vnd.github.v3.raw",
     };

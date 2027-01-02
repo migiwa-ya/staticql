@@ -354,3 +354,12 @@ describe("ScriptRepository", () => {
     expect(await reader.read()).toEqual({ value: undefined, done: true });
   });
 });
+
+it("encodes the script URL while registering the original path", async () => {
+  const repository = new ScriptRepository("file:///data/");
+  const path = "p/日 #?%.md";
+  const content = repository.readFile(path);
+  registerAndLoad(browser.scripts[0]!, path, "content");
+  await expect(content).resolves.toBe("content");
+  expect(browser.scripts[0]!.src).toBe("file:///data/p/%E6%97%A5%20%23%3F%25.md.js");
+});

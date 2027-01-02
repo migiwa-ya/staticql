@@ -36,7 +36,7 @@ export function simpleValidate(
   }
 
   // Handle arrays
-  if (types.includes("array")) {
+  if (types.includes("array") && (Array.isArray(data) || types.length === 1)) {
     if (!Array.isArray(data)) {
       throw new Error(
         `Expected array at '${fullPath}', got ${typeof data}, at: ${originData}`
@@ -51,8 +51,9 @@ export function simpleValidate(
   }
 
   // Handle objects
-  if (types.includes("object")) {
-    if (typeof data !== "object" || Array.isArray(data)) {
+  const isObject = typeof data === "object" && !Array.isArray(data);
+  if (types.includes("object") && (isObject || types.length === 1)) {
+    if (!isObject) {
       throw new Error(`Expected object at '${fullPath}', got ${typeof data}`);
     }
 

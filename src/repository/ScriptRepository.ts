@@ -2,6 +2,7 @@ import { SourceConfigResolver } from "../SourceConfigResolver.js";
 import { parsePrefixDict } from "../utils/normalize.js";
 import { joinPath, toI, toP } from "../utils/path.js";
 import type { StorageRepository } from "./StorageRepository.js";
+import { encodePath } from "./encodePath.js";
 import { NotFoundError } from "./errors.js";
 
 export type ScriptAbsencePolicy = "lenient" | "manifest";
@@ -158,7 +159,7 @@ export class ScriptRepository implements StorageRepository {
   }
 
   private loadScript(urlPath: string, registeredPath: string, requireRegistration: boolean): Promise<string> {
-    const url = new URL(urlPath, this.baseUrl).href;
+    const url = new URL(encodePath(urlPath), this.baseUrl).href;
     return new Promise((resolve, reject) => {
       const script = document.createElement("script");
       script.src = url;

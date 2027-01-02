@@ -1,5 +1,6 @@
 import { describe, test, expect } from "vitest";
 import { parseYAML } from "../src/parser/yaml.js";
+import { parseFrontMatter } from "../src/parser/frontMatter.js";
 
 describe("parseYAML", () => {
   describe("blank lines (#46)", () => {
@@ -330,4 +331,41 @@ describe("parseYAML", () => {
       expect(result).toEqual({ key: undefined });
     });
   });
+});
+
+test("treats URL, time and quoted colon list items as scalars", () => {
+  const expected = ["https://example.com/a", "10:30", '"a: b"'];
+  expect(parseYAML({ rawContent: expected.map((item) => "- " + item).join("\n") })).toEqual(expected);
+  expect(parseYAML({ rawContent: "items:\n" + expected.map((item) => "  - " + item).join("\n") })).toEqual({ items: expected });
+});
+
+test("reads same-indent arrays with sibling keys, comments and nested objects", () => {
+  const rawContent = "title: A\ntags:\n\n# tags\n- a\n\n- b\nmeta:\n  items:\n  - name: N\n    tags:\n    - x\n    - y\n  count: 1\nend: B";
+  expect(parseYAML({ rawContent })).toEqual({
+    title: "A", tags: ["a", "b"], meta: { items: [{ name: "N", tags: ["x", "y"] }], count: 1 }, end: "B",
+  });
+  expect(parseYAML({ rawContent: "- tags:\n  - a\n  name: N\n- name: M" })).toEqual([{ tags: ["a"], name: "N" }, { name: "M" }]);
+});
+
+test("splits inline YAML arrays only at unquoted commas", () => {
+  const rawContent = String.raw`tags: ["a, b", 'it''s, fine', "a\", b", c, 007]`;
+  expect(parseYAML({ rawContent })).toEqual({ tags: ["a, b", "it''s, fine", String.raw`a\", b`, "c", "007"] });
+});
+
+test.each([
+  ["BOM", "\uFEFF---\nname: A\n---\nbody", { name: "A" }],
+  ["empty block", "---\n---\nname: Body\n---\n", {}],
+  ["closing line suffix", "---\nname: A\n---title\nnext: B\n---\n", { name: "A", next: "B" }],
+  ["CRLF", "\uFEFF---\r\nname: A\r\n--- \t\r\nbody", { name: "A" }],
+])("reads front matter with %s", (_name, rawContent, expected) => {
+  expect(parseFrontMatter({ rawContent })).toEqual(expected);
+});
+
+test.each([
+  ["after a block marker", "desc: |\n  intro\n  - point\nnext: 1", { next: 1 }],
+  ["after a text value", "a: text\n  - x\nb: 1", { a: "text", b: 1 }],
+  ["at the same indentation as the keys", "a: 1\n- x\nb: 2", { a: 1, b: 2 }],
+  ["after a more deeply indented list", "k:\n    - a\n  - b\nn: 1", { k: ["a"], n: 1 }],
+])("keeps later YAML keys after an unexpected list item %s", (_name, rawContent, expected) => {
+  expect(parseYAML({ rawContent })).toMatchObject(expected);
 });

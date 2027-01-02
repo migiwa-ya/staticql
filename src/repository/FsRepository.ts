@@ -2,6 +2,7 @@ import { promises as fs } from "fs";
 import * as path from "path";
 import { StorageRepository } from "./StorageRepository.js";
 import { Readable } from "node:stream";
+import { SourceConfigResolver as Resolver } from "../SourceConfigResolver.js";
 import { NotFoundError } from "./errors.js";
 
 function isAbsent(error: unknown): boolean {
@@ -96,18 +97,24 @@ export class FsRepository implements StorageRepository {
    * @returns List of relative file paths.
    */
   async listFiles(pathString: string): Promise<string[]> {
-    const abs = path.resolve(this.baseDir, pathString.replace(/\*.*$/, ""));
+    const wildcard = pathString.includes("*");
+    const pattern = path.relative(this.baseDir, path.resolve(this.baseDir, pathString))
+      .split(path.sep).join("/");
+    const directory = wildcard ? Resolver.extractBaseDir(pattern) : pathString;
+    const abs = path.resolve(this.baseDir, directory);
     const result: string[] = [];
 
     if ((await fs.stat(abs)).isFile()) {
-      return [path.relative(this.baseDir, abs)];
+      return wildcard ? [] : [path.relative(this.baseDir, abs)];
     }
 
     for await (const file of this.walk(abs)) {
-      result.push(file);
+      if (!wildcard || Resolver.sourceFilePatternTest(pattern, file.split(path.sep).join("/"))) {
+        result.push(file);
+      }
     }
 
-    return result;
+    return result.sort();
   }
 
   /**

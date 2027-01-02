@@ -46,8 +46,8 @@ export class MultiRepository implements StorageRepository {
 
   private getReadRepositoryForPattern(pattern: string): StorageRepository {
     if (this.resolver && this.sourceRepositories) {
-      for (const [name, rsc] of Object.entries(this.resolver.resolveAll())) {
-        if (rsc.pattern === pattern) {
+      for (const { name, pattern: sourcePattern } of this.resolver.resolveAll()) {
+        if (sourcePattern === pattern) {
           const repo = this.sourceRepositories[name];
           if (repo) {
             return repo;

@@ -1,3 +1,34 @@
+function closesQuote(text: string, index: number, quote: string): boolean {
+  if (text[index] !== quote) return false;
+  if (quote === "'") return text[index + 1] !== "'";
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === "\\"; i--) backslashes++;
+  return backslashes % 2 === 0;
+}
+
+function splitInlineArray(text: string): string[] {
+  const items: string[] = [];
+  let quote: string | undefined;
+  let start = 0;
+  let itemStarted = false;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (quote) {
+      if (closesQuote(text, i, quote)) quote = undefined;
+      else if (quote === "'" && char === "'" && text[i + 1] === "'") i++;
+    } else if (char === ",") {
+      items.push(text.slice(start, i));
+      start = i + 1;
+      itemStarted = false;
+    } else if (!itemStarted && !/\s/.test(char)) {
+      itemStarted = true;
+      if (char === '"' || char === "'") quote = char;
+    }
+  }
+  items.push(text.slice(start));
+  return items;
+}
+
 function stripComments(lines: string[]): string[] {
   const result: string[] = [];
   let flowDepth = 0;
@@ -14,21 +45,11 @@ function stripComments(lines: string[]): string[] {
     for (let i = 0; i < line.length; i++) {
       const char = line[i];
       if (quote !== null) {
-        if (char === quote) {
-          if (quote === "'" && line[i + 1] === "'") {
-            i++;
-            continue;
-          }
-          let backslashes = 0;
-          if (quote === '"') {
-            for (let j = i - 1; j >= 0 && line[j] === "\\"; j--) {
-              backslashes++;
-            }
-          }
-          if (backslashes % 2 === 0) {
-            quote = null;
-            if (flowDepth > 0) flowItem = "scalar";
-          }
+        if (closesQuote(line, i, quote)) {
+          quote = null;
+          if (flowDepth > 0) flowItem = "scalar";
+        } else if (quote === "'" && char === "'" && line[i + 1] === "'") {
+          i++;
         }
         continue;
       }
@@ -103,133 +124,90 @@ export function parseYAML({ rawContent }: { rawContent: string }): any {
 
   // Root-level array
   if (lines[idx] && lines[idx].trim().startsWith("- ")) {
-    return parseArrayBlock(0);
+    return parseArrayBlock(lines[idx].match(/^\s*/)![0].length);
   }
 
-  function parseBlock(indent = 0): any {
-    const result: any = {};
-    let arr: any[] | null = null;
+  function parseBlock(indent = 0): Record<string, any> {
+    const result: Record<string, any> = {};
 
     while (idx < lines.length) {
-      let line = lines[idx];
-      if (!line.trim() || line.trim().startsWith("#")) {
+      const line = lines[idx];
+      if (!line.trim()) {
         idx++;
         continue;
       }
 
-      const currentIndent = line.match(/^(\s*)/)![1].length;
+      const currentIndent = line.match(/^\s*/)![0].length;
       if (currentIndent < indent) break;
 
-      if (line.includes(":")) {
-        const [key, ...rest] = line.split(":");
-        let value = rest.join(":").trim();
-        idx++;
-
-        // Multi-line inline array
-        if (value.startsWith("[") && !value.endsWith("]")) {
-          let arrLines = [value];
-          while (idx < lines.length) {
-            const l = lines[idx].trim();
-            arrLines.push(l);
-            idx++;
-            if (l.endsWith("]")) break;
-          }
-          value = arrLines.join(" ").replace(/\s+/g, " ").trim();
-        }
-
-        let nextIdx = idx;
-        while (nextIdx < lines.length && !lines[nextIdx].trim()) nextIdx++;
-        const nextLine = lines[nextIdx];
-        const match = nextLine?.match(/^(\s*)/);
-
-        if (
-          value === "" &&
-          match &&
-          match[1].length > currentIndent &&
-          nextLine.trim().startsWith("- ")
-        ) {
-          // Nested array
-          result[key.trim()] = parseArrayBlock(currentIndent + 2);
-        } else if (
-          value === "" &&
-          match &&
-          match[1].length > currentIndent &&
-          nextLine.trim().startsWith("[")
-        ) {
-          // Multi-line inline array
-          let arrLines = [];
-          while (idx < lines.length) {
-            const l = lines[idx].trim();
-            arrLines.push(l);
-            idx++;
-            if (l.endsWith("]")) break;
-          }
-          const arrValue = arrLines.join(" ").replace(/\s+/g, " ").trim();
-          result[key.trim()] = parseValue(arrValue);
-        } else if (match && match[1].length > currentIndent) {
-          const child = parseBlock(currentIndent + 2);
-          result[key.trim()] = Object.keys(child).length
-            ? child
-            : parseValue(value);
-        } else {
-          result[key.trim()] = parseValue(value);
-        }
-      } else if (line.trim().startsWith("- ")) {
-        if (!arr) arr = [];
-        let itemLine = line.slice(line.indexOf("- ") + 2);
-
-        if (itemLine.includes(":")) {
-          const [firstKey, ...rest] = itemLine.split(":");
-          const firstValue = rest.join(":").trim();
-          const obj: any = {};
-          obj[firstKey.trim()] = parseValue(firstValue);
-          idx++;
-          const child = parseBlock(currentIndent + 2);
-          Object.assign(obj, child);
-          arr.push(obj);
-        } else {
-          arr.push(parseValue(itemLine.trim()));
-          idx++;
-        }
-      } else {
-        idx++;
-      }
+      idx++;
+      if (line.trim().startsWith("- ")) continue;
+      const separator = line.indexOf(":");
+      if (separator !== -1) parseMapping(result, line, currentIndent, separator);
     }
 
-    if (arr && arr.length > 0) return arr;
-    if (arr && arr.length === 0 && indent === 0) return [];
     return result;
   }
 
-  function parseArrayBlock(indent = 0): any[] {
+  function parseMapping(
+    result: Record<string, any>, line: string, indent: number, separator: number
+  ): void {
+    const key = line.slice(0, separator).trim();
+    let value = line.slice(separator + 1).trim();
+
+    if (value.startsWith("[") && !value.endsWith("]")) {
+      value = readInlineArray([value]);
+    }
+
+    let nextIdx = idx;
+    while (nextIdx < lines.length && !lines[nextIdx].trim()) nextIdx++;
+    const nextLine = lines[nextIdx];
+    const nextIndent = nextLine?.match(/^\s*/)![0].length ?? -1;
+
+    if (value === "" && nextIndent >= indent && nextLine.trim().startsWith("- ")) {
+      result[key] = parseArrayBlock(nextIndent);
+    } else if (value === "" && nextIndent > indent && nextLine.trim().startsWith("[")) {
+      result[key] = parseValue(readInlineArray([]));
+    } else if (nextIndent > indent) {
+      const child = parseBlock(nextIndent);
+      result[key] = Object.keys(child).length ? child : parseValue(value);
+    } else {
+      result[key] = parseValue(value);
+    }
+  }
+
+  function readInlineArray(parts: string[]): string {
+    while (idx < lines.length) {
+      const line = lines[idx++].trim();
+      parts.push(line);
+      if (line.endsWith("]")) break;
+    }
+    return parts.join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function parseArrayBlock(indent: number): any[] {
     const arr: any[] = [];
     while (idx < lines.length) {
-      let line = lines[idx];
-      if (!line.trim() || line.trim().startsWith("#")) {
+      const line = lines[idx];
+      if (!line.trim()) {
         idx++;
         continue;
       }
 
-      const currentIndent = line.match(/^(\s*)/)![1].length;
-      if (currentIndent < indent) break;
+      const marker = line.match(/^(\s*)- +/);
+      if (!marker || marker[1].length !== indent) break;
 
-      if (line.trim().startsWith("- ")) {
-        let itemLine = line.slice(line.indexOf("- ") + 2);
-        if (itemLine.includes(":")) {
-          const [firstKey, ...rest] = itemLine.split(":");
-          const firstValue = rest.join(":").trim();
-          const obj: any = {};
-          obj[firstKey.trim()] = parseValue(firstValue);
-          idx++;
-          const child = parseBlock(currentIndent + 2);
-          Object.assign(obj, child);
-          arr.push(obj);
-        } else {
-          arr.push(parseValue(itemLine.trim()));
-          idx++;
-        }
+      idx++;
+      const itemLine = line.slice(marker[0].length).trim();
+      const quotedScalar = /^(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')$/.test(itemLine);
+      const separator = quotedScalar ? -1 : itemLine.search(/:(?=\s|$)/);
+      if (separator === -1) {
+        arr.push(parseValue(itemLine));
       } else {
-        break;
+        const obj: Record<string, any> = {};
+        parseMapping(obj, itemLine, marker[0].length, separator);
+        Object.assign(obj, parseBlock(marker[0].length));
+        arr.push(obj);
       }
     }
     return arr;
@@ -241,10 +219,8 @@ export function parseYAML({ rawContent }: { rawContent: string }): any {
     if (/^-?\d+(\.\d+)?$/.test(val)) return Number(val);
 
     if (val.startsWith("[") && val.endsWith("]")) {
-      return val
-        .slice(1, -1)
-        .split(",")
-        .map((s) => s.replace(/^[\s'"]+|[\s'",]+$/g, ""))
+      return splitInlineArray(val.slice(1, -1))
+        .map((s) => s.replace(/^[\s'"]+|[\s'"]+$/g, ""))
         .filter((s) => s.length > 0);
     }
 
