@@ -5,7 +5,7 @@ import path from "node:path";
 import { defineStaticQL, StaticQLConfig } from "../src/index.js";
 import { StaticQL } from "../src/StaticQL.js";
 import { FsRepository } from "../src/repository/FsRepository.js";
-import { DirectRelation, SourceRecord } from "../src/types.js";
+import { DirectRelation, SourceRecord, ThroughRelation } from "../src/types.js";
 
 type FixtureRecord = { slug: string; [key: string]: unknown };
 type JoinedRecord = SourceRecord & {
@@ -221,4 +221,32 @@ describe("direct relations (#42)", () => {
       await assertMatchesJoin();
     }
   );
+});
+
+it("deduplicates through join targets by slug in first-match order", async () => {
+  writeRecords("rows", [{ slug: "row" }]);
+  writeRecords("links", [
+    { slug: "first", owner: "row", codes: ["zed", "aye"] },
+    { slug: "second", owner: "row", codes: ["alias", "aye"] },
+  ]);
+  writeRecords("targets", [
+    { slug: "a", codes: ["aye"] },
+    { slug: "z", codes: ["zed", "alias"] },
+  ]);
+  const many: ThroughRelation = {
+    type: "hasManyThrough", through: "links", to: "targets",
+    sourceLocalKey: "slug", throughForeignKey: "owner",
+    throughLocalKey: "codes", targetForeignKey: "codes",
+  };
+  const source = (name: string) => ({ type: "markdown", pattern: `${name}/*.md`, schema: {} });
+  const staticql = defineStaticQL({ sources: {
+    rows: { ...source("rows"), relations: { many, one: { ...many, type: "hasOneThrough" } } },
+    links: source("links"),
+    targets: source("targets"),
+  } })({ repository: new FsRepository(root) });
+  await staticql.saveIndexes();
+  const { data } = await staticql.from<SourceRecord & { many: SourceRecord[]; one: SourceRecord | null }>("rows")
+    .join("many").join("one").exec();
+  expect(data[0].many.map(({ slug }) => slug)).toEqual(["z", "a"]);
+  expect(data[0].one?.slug).toBe("z");
 });
