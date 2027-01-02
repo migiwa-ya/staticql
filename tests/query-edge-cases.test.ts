@@ -195,19 +195,42 @@ it("returns scalar and array joins for missing, single and multiple targets", as
   expect(desc.inverseMany).toEqual(["z", "a"]);
 });
 
-it("rejects inverse-join ordering when one target has an empty indexed rank", async () => {
+it("orders sparse titles in through and inverse-many joins across pages", async () => {
   const sql = defineStaticQL({ sources: {
-    rows: { ...source("rows"), index: { rank: {} }, relations: { inverse: direct("belongsTo") } },
-    targets: { ...source("targets"), index: { rank: {} } },
+    rows: { ...source("rows"), index: { title: {} }, relations },
+    links: { ...source("links"), index: { title: {} } },
+    targets: { ...source("targets"), index: { title: {} } },
   } })({ repository });
-  await put("targets", "a", { code: "blank", rank: "" });
-  await put("targets", "b", { code: "filled", rank: "first" });
-  await put("rows", "ab", { codes: ["blank", "filled"], rank: "first" });
-  await put("rows", "ba", { codes: ["filled", "blank"], rank: "second" });
+  await put("rows", "a", { title: "Second", codes: ["z", "y", "x"] });
+  await put("rows", "b", { title: "First", codes: ["y"] });
+  await put("targets", "a", { code: "x" });
+  await put("targets", "b", { code: "x", title: "" });
+  await put("targets", "c", { code: "y", title: "Zoology" });
+  await put("targets", "d", { code: "z", title: "Apple" });
+  await put("links", "a", { owner: "a", codes: ["x"] });
+  await put("links", "b", { owner: "a", codes: ["y"], title: "" });
+  await put("links", "c", { owner: "a", codes: ["z"], title: "Third" });
+  await put("links", "d", { owner: "b", codes: ["y"], title: "Fourth" });
   await sql.saveIndexes();
-  for (const slug of ["ab", "ba"]) {
-    await expect(sql.from<SourceRecord, QueryField>("rows").orderBy("rank").join("inverse").find(slug))
-      .rejects.toThrow("orderby need index");
+
+  // Joined arrays compare first-character index keys: "" < "0041" (A) < "005a" (Z) < missing.
+  const expected = {
+    asc: [["b", ["c"], ["c"]], ["a", ["c", "d", "b", "a"], ["b", "d", "c", "a"]]],
+    desc: [["a", ["a", "b", "d", "c"], ["a", "c", "d", "b"]], ["b", ["c"], ["c"]]],
+  };
+  const summarize = ({ slug, viaMany, inverseMany }: SourceRecord) =>
+    [slug, slugs(viaMany), slugs(inverseMany)];
+  for (const direction of ["asc", "desc"] as const) {
+    const query = () => sql.from<SourceRecord, QueryField>("rows").orderBy("title", direction)
+      .join("viaMany").join("inverseMany");
+    const both = await query().pageSize(2).exec();
+    expect(both.data.map(summarize)).toEqual(expected[direction]);
+    const first = await query().pageSize(1).exec();
+    expect(first.data.map(summarize)).toEqual(expected[direction].slice(0, 1));
+    expect(first.pageInfo.hasNextPage).toBe(true);
+    const second = await query().pageSize(1).cursor(first.pageInfo.endCursor).exec();
+    expect(second.data.map(summarize)).toEqual(expected[direction].slice(1));
+    expect(second.pageInfo.hasNextPage).toBe(false);
   }
 });
 

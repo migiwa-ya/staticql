@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import { afterEach, expect, it, vi } from "vitest";
 import type { StaticQLConfig } from "../src/index.js";
+import { registerParser } from "../src/parser/index.js";
 import { extractDiff } from "../src/diff/extractDiff.js";
 import { GitDiffProvider, GitHubDiffProvider, type DiffLine, type DiffProvider } from "../src/diff/providers/index.js";
 
@@ -194,5 +195,23 @@ it("extracts added and copied GitHub files with repository-relative paths", asyn
   expect(await diff("../../content", new FixtureGitHubProvider({ repo: "example/repo" }))).toEqual([
     { source: "posts", status: "A", slug: "added", fields: { slug: "added", title: ["added"] } },
     { source: "posts", status: "A", slug: "copied", fields: { slug: "copied", title: ["copied"] } },
+  ]);
+});
+
+it("extracts a custom index change from a nested getter", async () => {
+  registerParser("getter-json", ({ rawContent }) => {
+    const { title } = JSON.parse(String(rawContent));
+    return { meta: { get title() { return title; } } };
+  });
+  expect(await diff(".", fixtureProvider([
+    { status: "M", path: "posts/a.json", before: '{"title":"Old"}', after: '{"title":"New"}' },
+  ]), {
+    config: { sources: {
+      posts: { ...config.sources.posts, type: "getter-json", index: {}, customIndex: { label: {} } },
+    } },
+    customIndexers: { "posts.label": (row) => row.meta.title },
+  })).toEqual([
+    { source: "posts", status: "M", slug: "a", fields: { slug: "a", label: "New" },
+      oldFields: { slug: "a", label: "Old" } },
   ]);
 });

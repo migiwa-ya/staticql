@@ -563,23 +563,15 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
     }));
   }
 
-  /** Preserve the existing ordering of joined arrays. */
+  /** Sort joined arrays in the article's orderBy direction. Ties keep their index order. */
   private sortRelationIndexes(matched: PrefixIndexLine[]) {
-    return matched.sort((a, b) => {
-      const [, avs] = Object.entries(a.ref)[0];
-      const [, bvs] = Object.entries(b.ref)[0];
-      const av = String(avs[String(this._orderByKey)]);
-      const bv = String(bvs[String(this._orderByKey)]);
-      const aEmpty = av == null || av === "";
-      const bEmpty = bv == null || bv === "";
-      if (aEmpty || bEmpty) {
-        throw new Error("orderby need index");
-      }
-      return this._orderByDirection === "desc"
-        ? bv.localeCompare(av)
-        : av.localeCompare(bv);
-    });
-
+    const key = String(this._orderByKey);
+    const direction = this._orderByDirection === "desc" ? -1 : 1;
+    const valueOf = (line: PrefixIndexLine) => {
+      const [ref] = Object.values(line.ref);
+      return Object.hasOwn(ref, key) ? String(ref[key]) : "undefined";
+    };
+    return matched.sort((a, b) => direction * valueOf(a).localeCompare(valueOf(b)));
   }
 
   private async sortMatchedIndexes(matched: PrefixIndexLine[], rsc: RSC) {

@@ -15,8 +15,8 @@ const seed = Number(process.env.PROPERTY_SEED ?? 380151);
 
 type Keys = string | readonly string[];
 type Article = { slug: string; parent: Keys; note: number };
-type Target = { slug: string; code: Keys; meta: { code: Keys }; name: string; length: number };
-type Link = { slug: string; owner: Keys; dest: Keys };
+type Target = { slug: string; code: Keys; meta: { code: Keys }; name: string; length: number; title?: string };
+type Link = { slug: string; owner: Keys; dest: Keys; title?: string };
 type Input = {
   p: readonly Article[];
   t: readonly Target[];
@@ -33,6 +33,7 @@ type Scenario = {
 };
 type Row = [field: typeof fields[number], value: string, vs: string, article: string];
 
+const articleTitle = ({ note, slug }: Article) => `${note}-${slug}`;
 const keys = (key: Keys) => typeof key === "string" ? [key] : key;
 
 function expectedTargets(input: Input, { type, foreignKey }: Scenario, article: Article): Target[] {
@@ -64,7 +65,10 @@ function expectedRows(input: Input, scenario: Scenario): string[] {
 
 function files(input: Input, { type, localKey, arrayLinks, fixedLinks }: Scenario) {
   const result: Record<string, unknown> = {};
-  for (const { slug, parent, note } of input.p) result[`p/${slug}.json`] = { [localKey]: parent, note };
+  for (const article of input.p) {
+    const { slug, parent, note } = article;
+    result[`p/${slug}.json`] = { [localKey]: parent, note, title: articleTitle(article) };
+  }
   for (const { slug, ...target } of input.t) result[`t/${slug}.json`] = target;
   if (type.endsWith("Through")) {
     if (fixedLinks) {
@@ -88,11 +92,12 @@ function check(scenario: Scenario, inputs: readonly Input[], label: string) {
         throughForeignKey: "owner", throughLocalKey: "dest", targetForeignKey: foreignKey }
       : { type, to: "t", localKey, foreignKey };
     const indexes = { "g.name": {}, "g.length": {} };
+    const titleIndex = { title: {} };
     const config: StaticQLConfig = { sources: {
-      p: { ...source("p/*.json", mode === "index" ? indexes : {}), relations: { g: relation },
+      p: { ...source("p/*.json", mode === "index" ? { ...titleIndex, ...indexes } : titleIndex), relations: { g: relation },
         ...(mode === "index" ? {} : { customIndex: indexes }) },
-      t: source("t/*.json"),
-      ...("through" in relation ? { m: source(scenario.fixedLinks ? "m.json" : "m/*.json") } : {}),
+      t: source("t/*.json", titleIndex),
+      ...("through" in relation ? { m: source(scenario.fixedLinks ? "m.json" : "m/*.json", titleIndex) } : {}),
     } };
     const customIndexers = mode === "callback" ? {
       "p.g.name": (row: SourceRecord) => {
@@ -151,6 +156,16 @@ function check(scenario: Scenario, inputs: readonly Input[], label: string) {
         const expectedEntries = expected.map((row) => JSON.parse(row) as Row);
         const oldAndNew = [...previousRows.map((row) => JSON.parse(row) as Row), ...expectedEntries];
         for (const [kind, repository, query] of [["full", full, rebuilt], ["incremental", current, sql]] as const) {
+          if (canJoin) {
+            const direction = step % 2 === 0 ? "asc" : "desc";
+            const wanted = [...input.p].sort((a, b) => articleTitle(a).localeCompare(articleTitle(b)));
+            if (direction === "desc") wanted.reverse();
+            const { data } = await query.from<SourceRecord, "title">("p").join("g").orderBy("title", direction).exec();
+            const relatedSlugs = (target: Target | Target[] | null) =>
+              [...new Set((Array.isArray(target) ? target : target ? [target] : []).map(({ slug }) => slug))].sort();
+            expect(data.map(({ slug, g }) => [slug, relatedSlugs(g)]), `${kind} title join ${direction}`)
+              .toEqual(wanted.map((article) => [article.slug, relatedSlugs(expectedTargets(input, scenario, article))]));
+          }
           await Promise.all(fields.map(async (field) => {
             const expectedField = expectedEntries.filter(([key]) => key === field);
             const actual = await indexRows(repository, `p.${field}`);
@@ -226,9 +241,18 @@ function randomInputs(caseSeed: number, arrayLinks: boolean): Input[] {
     m: modified.m.filter(({ slug }) => slug !== second) };
   // Move the last slug so the move also preserves the original file traversal order.
   const moved = [first, third].sort().at(-1);
-  return [initial, added, reordered, modified, deleted,
+  const steps = [initial, added, reordered, modified, deleted,
     arrayLinks ? { ...deleted, moved } : { ...deleted, m: [link(first), ...deleted.m.slice(1)] },
     { ...deleted, p: [article(first, 3), article(second, 3)], t: [...deleted.t, target(third)] }];
+  const titles = [{}, { title: "" }, { title: "filled" }];
+  const withTitle = <T extends { slug: string }>(row: T, offset: number) =>
+    ({ ...row, ...titles[(slugs.findIndex((slug) => slug === row.slug) + offset) % titles.length] });
+  const offset = pick([0, 1, 2]);
+  return steps.map((input) => ({
+    ...input,
+    t: input.t.map((row) => withTitle(row, offset)),
+    m: input.m.map((row) => withTitle(row, offset + 1)),
+  }));
 }
 
 it.concurrent.each(Array.from({ length: runs }, (_, run) => run))("randomized relation updates %i", async (run) => {

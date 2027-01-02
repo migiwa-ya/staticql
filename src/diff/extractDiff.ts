@@ -108,6 +108,7 @@ function sameArticle(record: unknown, previous: unknown): boolean {
     breakLength: Infinity,
     compact: true,
     customInspect: false,
+    getters: true,
     sorted: false,
   };
   try {
