@@ -1,3 +1,4 @@
+import { INDEX_PREFIX } from "../constants.js";
 import { StorageRepository } from "./StorageRepository.js";
 import { SourceConfigResolver } from "../SourceConfigResolver.js";
 
@@ -62,9 +63,10 @@ export class MultiRepository implements StorageRepository {
   }
 
   private getReadRepositoryForPath(path: string): StorageRepository {
-    if (this.resolver && this.sourceRepositories) {
+    if (!(path.startsWith(INDEX_PREFIX + "/") && path.endsWith(".jsonl")) &&
+        this.resolver && this.sourceRepositories) {
       for (const { name, pattern } of this.resolver.resolveAll()) {
-        if (SourceConfigResolver.patternTest(pattern, path)) {
+        if (SourceConfigResolver.sourceFilePatternTest(pattern, path)) {
           const repo = this.sourceRepositories[name];
           if (repo) {
             return repo;
@@ -81,7 +83,11 @@ export class MultiRepository implements StorageRepository {
 
   async listFiles(pattern: string): Promise<string[]> {
     const repo = this.getReadRepositoryForPattern(pattern);
-    return repo.listFiles(pattern);
+    const paths = await repo.listFiles(pattern);
+    if (!paths.length && this.defaultRepository && repo !== this.defaultRepository) {
+      return this.defaultRepository.listFiles(pattern);
+    }
+    return paths;
   }
 
   async readFile(path: string): Promise<string> {

@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { SourceConfigResolver as Resolver } from "../src/SourceConfigResolver.js";
 import { FsRepository } from "../src/repository/FsRepository.js";
 import { MultiRepository } from "../src/repository/MultiRepository.js";
@@ -110,4 +110,42 @@ it("keeps public glob matching segment-based while slug paths can span directori
   expect(Resolver.patternTest("p/*.md", "p/sub/nested.md")).toBe(false);
   expect(Resolver.patternTest("p/**/*.md", "p/direct.md")).toBe(true);
   expect(Resolver.patternTest("p/**/*.md", "p/sub/nested.md")).toBe(true);
+});
+
+it("falls back from an empty source listing without listing the same repository twice", async () => {
+  const fallback = new R2Repository(bucketWithKeys(["p/a.json"]));
+  const empty = new R2Repository(bucketWithKeys([]));
+  const resolver = new Resolver({ p: { type: "json", pattern: "p/*.json", schema: {} } });
+  const multi = new MultiRepository(fallback, { p: empty });
+  multi.setResolver(resolver);
+  await expect(multi.listFiles("p/*.json")).resolves.toEqual(["p/a.json"]);
+
+  const list = vi.spyOn(empty, "listFiles");
+  const same = new MultiRepository(empty, { p: empty });
+  same.setResolver(resolver);
+  await expect(same.listFiles("p/*.json")).resolves.toEqual([]);
+  expect(list).toHaveBeenCalledTimes(1);
+});
+
+it.each(["p/sub/b.json", "index/p.slug/_prefixes.jsonl"])("routes reads of %s", async (file) => {
+  const fallback = new R2Repository(bucketWithKeys([]), "default");
+  const source = new R2Repository(bucketWithKeys([]), "source");
+  const destination = file.startsWith("index/") ? fallback : source;
+  await destination.writeFile(file, "");
+  const multi = new MultiRepository(fallback, { p: source, indexes: source });
+  multi.setResolver(new Resolver({
+    p: { type: "json", pattern: "p/*.json", schema: {} },
+    indexes: { type: "json", pattern: "index/**/*.jsonl", schema: {} },
+  }));
+  await expect(multi.exists(file)).resolves.toBe(true);
+  await expect(multi.readFile(file)).resolves.toBe((destination === fallback ? "default/" : "source/") + file);
+  expect(await new Response(await multi.openFileStream(file)).text()).toBe(
+    (destination === fallback ? "default/" : "source/") + file
+  );
+});
+
+it("lists only an exact R2 key and its directory descendants", async () => {
+  const repository = new R2Repository(bucketWithKeys(["tags.json", "tags.json.bak", "tags.json/a"]));
+  await expect(repository.listFiles("tags.json")).resolves.toEqual(["tags.json", "tags.json/a"]);
+  await expect(repository.listFiles("tags.json/")).resolves.toEqual(["tags.json/a"]);
 });

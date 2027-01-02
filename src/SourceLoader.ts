@@ -65,7 +65,9 @@ export class SourceLoader<T extends SourceRecord> {
 
     if (Array.isArray(parsed)) {
       parsed.map((p) => this.validator.validate(p, rsc.schema, rsc.name));
-      validated = parsed.flat();
+      validated = parsed.flat().map((record) =>
+        typeof record?.slug === "number" ? { ...record, slug: String(record.slug) } : record
+      );
     } else {
       parsed.slug = Resolver.getSlugFromPath(rsc.pattern, filePath);
       this.validator.validate(parsed, rsc.schema, rsc.name);
@@ -100,14 +102,17 @@ export class SourceLoader<T extends SourceRecord> {
       const { parsed, raw } = await this.parseFile(filePath, rsc);
 
       if (Array.isArray(parsed)) {
-        const found = parsed.find((item) => item && item.slug === slug);
+        const found = parsed.find((item) => item && (item.slug === slug ||
+          (typeof item.slug === "number" && String(item.slug) === slug)));
         if (!found)
           throw new Error(`Slug '${slug}' not found in file: ${filePath}`);
         this.validator.validate(found, rsc.schema, rsc.name);
+        if (typeof found.slug === "number") return { ...found, slug, raw } as T;
         found.raw = raw;
         return found as T;
       } else {
         this.validator.validate(parsed, rsc.schema, rsc.name);
+        if (typeof parsed.slug === "number") return { ...parsed, slug: String(parsed.slug), raw };
         parsed.raw = raw;
         return parsed as T;
       }

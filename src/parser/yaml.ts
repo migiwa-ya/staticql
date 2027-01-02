@@ -111,13 +111,13 @@ function stripComments(lines: string[]): string[] {
  * @returns Parsed JavaScript object or array.
  */
 export function parseYAML({ rawContent }: { rawContent: string }): any {
-  const lines = stripComments(rawContent.replace(/\r\n/g, "\n").split("\n"));
+  const lines = stripComments(rawContent.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split("\n"));
   let idx = 0;
 
-  // Skip initial blank lines or comments
+  // Skip leading blank lines and document markers.
   while (
     idx < lines.length &&
-    (!lines[idx].trim() || lines[idx].trim().startsWith("#"))
+    (!lines[idx].trim() || lines[idx].trim() === "---")
   ) {
     idx++;
   }
@@ -164,8 +164,10 @@ export function parseYAML({ rawContent }: { rawContent: string }): any {
     const nextLine = lines[nextIdx];
     const nextIndent = nextLine?.match(/^\s*/)![0].length ?? -1;
 
-    if (value === "" && nextIndent >= indent && nextLine.trim().startsWith("- ")) {
-      result[key] = parseArrayBlock(nextIndent);
+    if ((value === "" || /^&\S+$/.test(value)) &&
+        nextIndent >= indent && nextLine.trim().startsWith("- ")) {
+      const minIndent = nextIndent === indent ? indent : indent + 1;
+      result[key] = parseArrayBlock(minIndent);
     } else if (value === "" && nextIndent > indent && nextLine.trim().startsWith("[")) {
       result[key] = parseValue(readInlineArray([]));
     } else if (nextIndent > indent) {
@@ -185,7 +187,7 @@ export function parseYAML({ rawContent }: { rawContent: string }): any {
     return parts.join(" ").replace(/\s+/g, " ").trim();
   }
 
-  function parseArrayBlock(indent: number): any[] {
+  function parseArrayBlock(minIndent: number): any[] {
     const arr: any[] = [];
     while (idx < lines.length) {
       const line = lines[idx];
@@ -195,7 +197,7 @@ export function parseYAML({ rawContent }: { rawContent: string }): any {
       }
 
       const marker = line.match(/^(\s*)- +/);
-      if (!marker || marker[1].length !== indent) break;
+      if (!marker || marker[1].length < minIndent) break;
 
       idx++;
       const itemLine = line.slice(marker[0].length).trim();

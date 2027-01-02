@@ -1,3 +1,4 @@
+import { parseJSON } from "../src/parser/json.js";
 import { describe, test, expect } from "vitest";
 import { parseYAML } from "../src/parser/yaml.js";
 import { parseFrontMatter } from "../src/parser/frontMatter.js";
@@ -355,9 +356,21 @@ test("splits inline YAML arrays only at unquoted commas", () => {
 test.each([
   ["BOM", "\uFEFF---\nname: A\n---\nbody", { name: "A" }],
   ["empty block", "---\n---\nname: Body\n---\n", {}],
-  ["closing line suffix", "---\nname: A\n---title\nnext: B\n---\n", { name: "A", next: "B" }],
+  ["closing line suffix", "---\nname: A\n---title\nnext: B\n---\n", { name: "A" }],
   ["CRLF", "\uFEFF---\r\nname: A\r\n--- \t\r\nbody", { name: "A" }],
 ])("reads front matter with %s", (_name, rawContent, expected) => {
+  expect(parseFrontMatter({ rawContent })).toEqual(expected);
+});
+
+test.each([
+  ["opening whitespace across lines", "\uFEFF---\u3000\n \t\nname: A\n---\n", { name: "A" }],
+  ["four closing hyphens", "---\nname: A\n----\nnext: B\n---\n", { name: "A" }],
+  ["body on the closing line", "---\nname: A\n--- body\nnext: B\n---\n", { name: "A" }],
+  ["full-width space on the closing line", "---\nname: A\n---\u3000\nnext: B\n---\n", { name: "A" }],
+  ["an empty block with closing whitespace", "---\n---\u3000\nname: Body\n---\n", {}],
+  ["a suffix immediately after the opening", "---\n---title\nname: A\n---\n", { name: "A" }],
+  ["a suffixed CRLF closing line", "---\r\nname: A\r\n---body\r\n", { name: "A" }],
+])("E2 reads front matter with %s", (_name, rawContent, expected) => {
   expect(parseFrontMatter({ rawContent })).toEqual(expected);
 });
 
@@ -365,7 +378,35 @@ test.each([
   ["after a block marker", "desc: |\n  intro\n  - point\nnext: 1", { next: 1 }],
   ["after a text value", "a: text\n  - x\nb: 1", { a: "text", b: 1 }],
   ["at the same indentation as the keys", "a: 1\n- x\nb: 2", { a: 1, b: 2 }],
-  ["after a more deeply indented list", "k:\n    - a\n  - b\nn: 1", { k: ["a"], n: 1 }],
+  ["after a more deeply indented list", "t:\n    - a\n  - b\nn: 1", { t: ["a", "b"], n: 1 }],
 ])("keeps later YAML keys after an unexpected list item %s", (_name, rawContent, expected) => {
   expect(parseYAML({ rawContent })).toMatchObject(expected);
+});
+
+test("E3 keeps an outer list item out of a nested list with shallower continuation", () => {
+  const rawContent = "k1:\n  - name: N\n    tags:\n        - x\n      - y\n  - name: M";
+  expect(parseYAML({ rawContent })).toEqual({ k1: [{ name: "N", tags: ["x", "y"] }, { name: "M" }] });
+});
+
+test("E3 accepts items at the key indentation only if the first item starts there", () => {
+  expect(parseYAML({ rawContent: "t:\n    - a\n- b\nn: 1" })).toEqual({ t: ["a"], n: 1 });
+  expect(parseYAML({ rawContent: "t:\n- a\n  - b\n- c\nn: 1" })).toEqual({ t: ["a", "b", "c"], n: 1 });
+});
+
+test("strips a leading BOM from YAML and JSON", () => {
+  expect(parseYAML({ rawContent: "\uFEFFflat:\n- a" })).toEqual({ flat: ["a"] });
+  expect(parseJSON({ rawContent: "\uFEFF{\"flat\":[\"a\"]}" })).toEqual({ flat: ["a"] });
+});
+
+test("skips an initial YAML document marker before a root array", () => {
+  expect(parseYAML({ rawContent: "---\n- a\n- b" })).toEqual(["a", "b"]);
+});
+
+test.each([
+  ["deeper item", "t:\n  - a\n   - b\n  - c", ["a", "b", "c"]],
+  ["anchor", "t: &x\n  - a\n  - b", ["a", "b"]],
+  ["nested marker", "t:\n  - - a\n    - b\n  - c", ["- a", "b", "c"]],
+  ["nested object arrays", "t:\n  - name: A\n    tags:\n      - a\n      - b\n  - name: B", [{ name: "A", tags: ["a", "b"] }, { name: "B" }]],
+])("reads YAML arrays with %s", (_name, rawContent, t) => {
+  expect(parseYAML({ rawContent })).toEqual({ t });
 });

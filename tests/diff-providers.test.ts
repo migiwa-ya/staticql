@@ -14,7 +14,7 @@ it("passes Git arguments directly and rejects invalid refs before running Git", 
   const file = "dir/a & b.md";
   await provider.gitShow("topic/branch", file);
   expect(execFileSync).toHaveBeenCalledWith("git", ["show", "topic/branch:" + file, "--"], expect.objectContaining({ cwd: "." }));
-  for (const ref of ["", "-flag"]) {
+  for (const ref of ["-flag"]) {
     await expect(provider.gitShow(ref, file)).rejects.toThrow();
     await expect(provider.diffLines(ref, "HEAD")).rejects.toThrow();
     await expect(provider.diffLines("main", ref)).rejects.toThrow();
@@ -65,6 +65,25 @@ it("encodes GitHub content path segments and ref", async () => {
   await new GitHubDiffProvider({ repo: "org/repo" }).gitShow("topic/a&b", "p/日 #%.md");
   expect(fetchMock).toHaveBeenCalledWith(
     "https://api.github.com/repos/org/repo/contents/p/%E6%97%A5%20%23%25.md?ref=topic%2Fa%26b",
+    expect.anything()
+  );
+});
+
+it("encodes both GitHub comparison refs", async () => {
+  const fetchMock = vi.fn(async () => Response.json({ files: [] }));
+  vi.stubGlobal("fetch", fetchMock);
+  await new GitHubDiffProvider({ repo: "org/repo" }).diffLines("base/a?b", "feat/#1");
+  expect(fetchMock).toHaveBeenCalledWith(
+    "https://api.github.com/repos/org/repo/compare/base%2Fa%3Fb...feat%2F%231",
+    expect.anything()
+  );
+});
+
+it.each([["HEAD~1", ""], ["", "HEAD"]])("passes empty comparison refs (%j, %j) to Git", async (base, head) => {
+  vi.mocked(execFileSync).mockReturnValue("");
+  await expect(new GitDiffProvider(".").diffLines(base, head)).resolves.toEqual([]);
+  expect(execFileSync).toHaveBeenLastCalledWith(
+    "git", ["diff", "--name-status", "-z", "--diff-filter=ADM", "--no-renames", base + ".." + head, "--"],
     expect.anything()
   );
 });

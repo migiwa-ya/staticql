@@ -7,6 +7,7 @@ import { defineStaticQL, StaticQLConfig } from "../src/index.js";
 import { FsRepository } from "../src/repository/FsRepository.js";
 import { MultiRepository } from "../src/repository/MultiRepository.js";
 import { NotFoundError } from "../src/repository/errors.js";
+import { extractDiff } from "../src/diff/extractDiff.js";
 import { readJsonlStream, readListStream } from "../src/utils/stream.js";
 
 const roots: string[] = [];
@@ -252,7 +253,7 @@ it.each(["direct", "through start", "through middle"])("A5 accepts an absent key
   await expectFull(root, sql);
 });
 
-it.each([true, false])("A6 removes stale gzip files with gzip enabled=%s", async (gzip) => {
+it.each([true, false])("A6 cleans up touched gzip files with gzip enabled=%s", async (gzip) => {
   const { root, repository } = fixture();
   await repository.writeFile("s/one.json", '{"name":"a"}');
   await repository.writeFile("s/two.json", '{"name":"b"}');
@@ -262,6 +263,7 @@ it.each([true, false])("A6 removes stale gzip files with gzip enabled=%s", async
     expect(result.status, result.stderr).toBe(0);
   };
   run();
+  expect(await repository.exists(aIndex + ".gz")).toBe(true);
   const orphan = "index/s.name/0064/_index.jsonl.gz";
   await repository.writeFile(orphan, "stale");
   await repository.writeFile("s/one.json", '{"name":"c"}');
@@ -269,8 +271,8 @@ it.each([true, false])("A6 removes stale gzip files with gzip enabled=%s", async
     { status: "M", source: "s", slug: "one", fields: { name: "c" }, oldFields: { name: "a" } },
   ]));
   run("--incremental", `--diff-file=${path.join(root, "diff.json")}`, ...(gzip ? [] : ["--no-gzip"]));
-  expect(await repository.exists(orphan)).toBe(!gzip);
   expect(await repository.exists(aIndex + ".gz")).toBe(false);
+  expect(await repository.exists(orphan)).toBe(true);
   expect(await repository.exists("index/s.name/0062/_index.jsonl.gz")).toBe(true);
   expect(await repository.exists("index/s.name/_prefixes.jsonl.gz")).toBe(gzip);
 });
@@ -361,4 +363,114 @@ it("A10 flattens mixed object and array files with the object listed first", asy
   const indexer = sql.getIndexer();
   await indexer.save();
   expect(await indexer.findExactIndexLines("s", "name", "ab")).toHaveLength(1);
+});
+
+it("updates a numeric YAML slug with a custom index", async () => {
+  const config: StaticQLConfig = { sources: {
+    s: { ...source("s"), type: "yaml", pattern: "s.yaml", customIndex: { k: {} } },
+  } };
+  const { root, repository, sql } = fixture(config);
+  const custom = { "s.k": (row: { slug: string; name: string }) => row.slug + row.name };
+  const before = "- slug: 1\n  name: x\n";
+  const after = "- slug: 1\n  name: y\n";
+  await repository.writeFile("s.yaml", before);
+  await sql.saveIndexes(custom);
+  await repository.writeFile("s.yaml", after);
+  const diff = await extractDiff({
+    baseRef: "base", headRef: "head", baseDir: root, config, customIndexers: custom,
+    diffProvider: {
+      diffLines: async () => [{ status: "M", path: "s.yaml" }],
+      gitShow: async (rev) => rev === "base" ? before : after,
+    },
+  });
+  await sql.getIndexer(custom).updateIndexesForFiles(diff);
+  const incremental = snapshot(root);
+  fs.rmSync(path.join(root, "index"), { recursive: true });
+  await sql.saveIndexes(custom);
+  expect(diff.map((entry) => entry.slug)).toEqual(["1"]);
+  expect(incremental).toEqual(snapshot(root));
+});
+
+it("removes every old row for M without oldFields and D without fields", async () => {
+  const { root, repository, sql } = fixture();
+  await repository.writeFile("s/a.json", '{"name":["xa","xb"]}');
+  await repository.writeFile("s/b.json", '{"name":"xa"}');
+  await repository.writeFile("s/c.json", '{"name":"xa"}');
+  await sql.saveIndexes();
+  await repository.writeFile("s/a.json", '{"name":"y"}');
+  await repository.removeFile("s/b.json");
+  await sql.getIndexer().updateIndexesForFiles([
+    { status: "M", source: "s", slug: "a", fields: { name: "y" } },
+    { status: "D", source: "s", slug: "b" },
+  ]);
+  await expectFull(root, sql);
+});
+
+it("indexes propagated articles with custom callbacks after resolving relations", async () => {
+  const { root, repository, sql } = fixture({ sources: {
+    s: { ...source("s"), index: { "rel.name": {} }, customIndex: { k: {} }, relations: {
+      rel: { type: "hasOne", to: "t", localKey: "target", foreignKey: "slug" },
+    } },
+    t: source("t"),
+  } });
+  const custom = { "s.k": (row: { rel: { name: string } }) => "K" + row.rel.name };
+  await repository.writeFile("s/a.json", '{"target":"a"}');
+  await repository.writeFile("t/a.json", '{"name":"x"}');
+  await sql.saveIndexes(custom);
+  await repository.writeFile("t/a.json", '{"name":"y"}');
+  await sql.getIndexer(custom).updateIndexesForFiles([
+    { status: "M", source: "t", slug: "a", fields: { name: "y" }, oldFields: { name: "x" } },
+  ]);
+  const incremental = snapshot(root);
+  fs.rmSync(path.join(root, "index"), { recursive: true });
+  await sql.saveIndexes(custom);
+  expect(incremental).toEqual(snapshot(root));
+});
+
+it.each(["direct", "through"])("allows a slug-keyed %s relation without children", async (kind) => {
+  const { root, repository, sql } = fixture({ sources: {
+    s: { ...source("s"), index: { "rel.name": {} }, relations: {
+      rel: kind === "direct"
+        ? { type: "hasMany", to: "t", localKey: "slug", foreignKey: "owner" }
+        : { type: "hasManyThrough", through: "m", to: "t", sourceLocalKey: "slug",
+            throughForeignKey: "owner", throughLocalKey: "target", targetForeignKey: "slug" },
+    } },
+    t: source("t"),
+    m: source("m"),
+  } });
+  await repository.writeFile("s/a.json", "{}");
+  await repository.writeFile("t/a.json", '{"owner":"a","name":"x"}');
+  await repository.writeFile("m/a.json", '{"owner":"a","target":"a"}');
+  await sql.saveIndexes();
+  await repository.writeFile("s/b.json", "{}");
+  await sql.getIndexer().updateIndexesForFiles([{ status: "A", source: "s", slug: "b" }]);
+  await expectFull(root, sql);
+});
+
+it("removes gzip siblings of deleted index files", async () => {
+  const { repository, sql } = fixture();
+  await repository.writeFile("s/a.json", '{"name":"a"}');
+  await sql.saveIndexes();
+  await repository.writeFile(aIndex + ".gz", "gzip sibling");
+  await repository.removeFile("s/a.json");
+  await sql.getIndexer().updateIndexesForFiles([
+    { status: "D", source: "s", slug: "a", fields: { name: "a" } },
+  ]);
+  await expect(repository.exists(aIndex + ".gz")).resolves.toBe(false);
+});
+
+it("skips empty directory cleanup if the repository cannot list directories", async () => {
+  const { repository, sql } = fixture();
+  await repository.writeFile("s/a.json", '{"name":"a"}');
+  await sql.saveIndexes();
+  await repository.removeFile("s/a.json");
+  const list = vi.spyOn(repository, "listFiles").mockRejectedValue(new Error("glob only"));
+  try {
+    await expect(sql.getIndexer().updateIndexesForFiles([
+      { status: "D", source: "s", slug: "a", fields: { name: "a" } },
+    ])).resolves.toContain(aIndex);
+    await expect(repository.exists(aIndex)).resolves.toBe(false);
+  } finally {
+    list.mockRestore();
+  }
 });

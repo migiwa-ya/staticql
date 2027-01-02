@@ -30,13 +30,15 @@ async function run() {
 
   const indexDir = path.resolve(outputDir, Indexer.indexPrefix);
 
+  if (touched.length) {
+    const stale = touched
+      .map((file) => path.resolve(outputDir, file))
+      .filter((file) => !gzip || !existsSync(file))
+      .map((file) => file + ".gz");
+    await removeGzipFiles(stale, indexDir);
+  }
   if (gzip) {
     await generateGzipFiles(indexDir);
-  } else if (touched.length) {
-    await removeGzipFiles(
-      touched.map((file) => path.resolve(outputDir, file + ".gz")),
-      indexDir
-    );
   }
 
   if (manifest) {
@@ -205,11 +207,6 @@ async function generateGzipFiles(indexDir: string) {
   logger.info("Generating gzip files...");
   const files = await walkDir(indexDir);
   const targets = files.filter((file) => file.endsWith(".jsonl"));
-  const originals = new Set(targets);
-  await removeGzipFiles(
-    files.filter((file) => file.endsWith(".jsonl.gz") && !originals.has(file.slice(0, -3))),
-    indexDir
-  );
 
   await Promise.all(
     targets.map(async (filePath) => {

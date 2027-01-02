@@ -8,9 +8,6 @@
  * @throws If the input is not valid JSON.
  */
 export function parseJSON({ rawContent }: { rawContent: string | Uint8Array }) {
-  return JSON.parse(
-    typeof rawContent === "string"
-      ? rawContent
-      : new TextDecoder().decode(rawContent)
-  );
+  const text = typeof rawContent === "string" ? rawContent : new TextDecoder().decode(rawContent);
+  return JSON.parse(text.replace(/^\uFEFF/, ""));
 }

@@ -181,7 +181,7 @@ export class IndexBuilder {
    * @param diffEntries - List of file change entries.
    */
   async updateIndexesForFiles(diffEntries: DiffEntry[]): Promise<string[]> {
-    const originalEntries = [...diffEntries];
+    const originalEntries = diffEntries.map((entry) => ({ ...entry, slug: String(entry.slug) }));
     const allSourceConfigs = this.resolver.resolveAll();
     const affectedSlugs = new Map<string, Set<string>>();
     const throughRecordsBySource = new Map<string, Promise<SourceRecord[]>>();
@@ -303,23 +303,8 @@ export class IndexBuilder {
         source,
         [...candidateSlugs].filter((slug) => !alreadyChanged.has(slug))
       );
-      const rsc = this.resolver.resolveOne(source);
-      for (const record of records) {
-        const fields: Record<string, unknown> = {};
-        for (const field of Object.keys(rsc.indexes ?? {})) {
-          const customIndexer = this.customIndexers[`${rsc.name}.${field}`];
-          fields[field] = customIndexer
-            ? customIndexer(record)
-            : resolveField(record, field);
-        }
-        fields.slug = record.slug;
-        propagatedEntries.push({
-          status: "M",
-          source,
-          slug: record.slug,
-          fields,
-          oldFields: { ...fields },
-        });
+      for (const { slug } of records) {
+        propagatedEntries.push({ status: "M", source, slug });
       }
     }
 
@@ -327,7 +312,7 @@ export class IndexBuilder {
     const entryGroup: EntryGroup = new Map();
     const touched = new Set<string>();
     const emptiedDirs = new Set<string>();
-    const removeIndexFile = async (path: string) => {
+    const removeFile = async (path: string) => {
       try {
         await this.repository.removeFile(path);
       } catch (error) {
@@ -335,13 +320,18 @@ export class IndexBuilder {
           "code" in error && error.code === "ENOENT";
         if (!isNotFoundError(error) && !isEnoent) throw error;
       }
+    };
+    const removeIndexFile = async (path: string) => {
+      const gzipPath = path + ".gz";
+      if (await this.repository.exists(gzipPath)) await removeFile(gzipPath);
+      await removeFile(path);
       touched.add(path);
       emptiedDirs.add(toParent(path));
     };
 
     for (const entry of diffEntries) {
       const statuses: Array<"A" | "D"> = entry.status === "M"
-        ? entry.oldFields ? ["D", "A"] : ["A"]
+        ? ["D", "A"]
         : [entry.status];
       if (!entryGroup.has(entry.source)) entryGroup.set(entry.source, new Map());
       const source = entryGroup.get(entry.source)!;
@@ -407,7 +397,7 @@ export class IndexBuilder {
     }
 
     function makePseudo(diff: DiffEntry): SourceRecord {
-      const record = { slug: diff.slug, ...diff.fields } as SourceRecord;
+      const record = { ...diff.fields, slug: diff.slug } as SourceRecord;
       Object.defineProperty(record, PSEUDO_FIELDS, {
         value: diff.fields ?? {},
         enumerable: true,
@@ -447,7 +437,8 @@ export class IndexBuilder {
                 .flat()
                 .filter((i): i is PrefixIndexLine => !!i);
 
-              if (!prefixIndexLine || !prefixIndexLine.length)
+              if (!prefixIndexLine.length && rel.sourceLocalKey === "slug") continue;
+              if (!prefixIndexLine.length)
                 throw new Error(
                   `[${rsc.name}] failed to find index lines for through relation: source=${rel.through}, field=${rel.throughForeignKey}`
                 );
@@ -461,6 +452,7 @@ export class IndexBuilder {
                 await this.sourceLoader.loadBySlugs(rel.through, slugs)
               );
 
+              if (!through.size && rel.sourceLocalKey === "slug") continue;
               if (!through.size) {
                 throw new Error(
                   `[${rsc.name}] is trying to relate to a non-existent [${rel.to}] source via [${rel.through}], or there is an inconsistency in the index. Please check and correct the existence of the difference file and source file, or rebuild the index.`
@@ -491,6 +483,7 @@ export class IndexBuilder {
 
               to = new Set(await this.sourceLoader.loadBySlugs(rel.to, slugs));
 
+              if (!to.size && rel.sourceLocalKey === "slug") continue;
               if (!to.size) {
                 throw new Error(
                   `[${rsc.name}] is trying to relate to a non-existent [${rel.to}] source, or there is an inconsistency in the index. Please check and correct the existence of the difference file and source file, or rebuild the index.`
@@ -527,6 +520,7 @@ export class IndexBuilder {
               await this.sourceLoader.loadBySlugs(rel.to, slugs)
             );
 
+            if (!to.size && rel.localKey === "slug") continue;
             if (!to.size) {
               throw new Error(
                 `[${rsc.name}] is trying to relate to a non-existent [${rel.to}] source, or there is an inconsistency in the index. Please check and correct the existence of the difference file and source file, or rebuild the index.`
@@ -685,46 +679,44 @@ export class IndexBuilder {
           recordStatuses.get(row) === status
         );
         if (!statusRecords.length) continue;
-        const fields = statusRecords.map((record) => this.extractIndexField(record, rsc));
-        const prefixes = this.getPrefixIndexPathByResolvedRecords(fields, rsc);
-        const entries = this.createIndexLines(fields, prefixes, rsc, status);
-
-        const customDeletes = new Map<string, Set<string>>();
+        const deletesByPath = new Map<string, Set<string>>();
+        const previousPrefixes = new Map<string, Map<string, Set<string>>>();
         if (status === "D") {
-          const customFields = Object.keys(rsc.indexes).filter((field) =>
-            Object.hasOwn(this.customIndexers, `${rsc.name}.${field}`)
-          );
-          if (customFields.length) {
-            const slugIndex = rsc.indexes.slug;
-            const previousByPath = new Map<string, Map<string, PrefixIndexLine["ref"][string]>>();
-            for (const { slug } of fields) {
-              const slugPath = toI(slugIndex.dir, getPrefixIndexPath(slug, slugIndex.depth));
-              if (!previousByPath.has(slugPath)) {
-                const refs = new Map<string, PrefixIndexLine["ref"][string]>();
-                for await (const line of this.reader.readIndexFileLines(slugPath, false)) {
-                  for (const [slug, ref] of Object.entries(line.ref)) refs.set(slug, ref);
-                }
-                previousByPath.set(slugPath, refs);
+          const slugIndex = rsc.indexes.slug;
+          const previousByPath = new Map<string, Map<string, PrefixIndexLine["ref"][string]>>();
+          for (const { slug } of statusRecords) {
+            const slugPath = toI(slugIndex.dir, getPrefixIndexPath(slug, slugIndex.depth));
+            if (!previousByPath.has(slugPath)) {
+              const refs = new Map<string, PrefixIndexLine["ref"][string]>();
+              for await (const line of this.reader.readIndexFileLines(slugPath, false)) {
+                for (const [slug, ref] of Object.entries(line.ref)) refs.set(slug, ref);
               }
-              const previous = previousByPath.get(slugPath)!.get(slug);
-              if (!previous) continue;
+              previousByPath.set(slugPath, refs);
+            }
+            const previous = previousByPath.get(slugPath)!.get(slug);
+            if (!previous) continue;
 
-              // A custom diff field contains only the callback result.
-              const paths = prefixes.get(slug)!;
-              for (const field of customFields) {
-                for (const prefix of previous[field] ?? []) {
-                  if (!paths.has(field)) paths.set(field, new Set());
-                  paths.get(field)!.add(prefix);
-                  const path = toI(rsc.indexes[field].dir, prefix);
-                  if (!customDeletes.has(path)) customDeletes.set(path, new Set());
-                  customDeletes.get(path)!.add(slug);
-                }
+            const paths = new Map<string, Set<string>>();
+            previousPrefixes.set(slug, paths);
+            for (const [field, index] of Object.entries(rsc.indexes)) {
+              const prefixes = previous[field] ?? [];
+              if (prefixes.length) paths.set(field, new Set(prefixes));
+              for (const prefix of prefixes) {
+                const path = toI(index.dir, prefix);
+                if (!deletesByPath.has(path)) deletesByPath.set(path, new Set());
+                deletesByPath.get(path)!.add(slug);
               }
             }
           }
         }
 
-        for (const path of new Set([...entries.keys(), ...customDeletes.keys()])) {
+        const fields = statusRecords.filter(({ slug }) => !previousPrefixes.has(slug))
+          .map((record) => this.extractIndexField(record, rsc, status === "A"));
+        const prefixes = this.getPrefixIndexPathByResolvedRecords(fields, rsc);
+        const entries = this.createIndexLines(fields, prefixes, rsc, status);
+        for (const [slug, paths] of previousPrefixes) prefixes.set(slug, paths);
+
+        for (const path of new Set([...entries.keys(), ...deletesByPath.keys()])) {
           const exists = await this.repository.exists(path);
           const data = new Map<string, PrefixIndexLine>();
           const key = (line: PrefixIndexLine, slug: string) => JSON.stringify([line.v, line.vs, slug]);
@@ -733,7 +725,7 @@ export class IndexBuilder {
             for (const rawLine of raw.split("\n").filter((line) => line.trim())) {
               const line: PrefixIndexLine = JSON.parse(rawLine);
               for (const [slug, ref] of Object.entries(line.ref)) {
-                if (customDeletes.get(path)?.has(slug)) continue;
+                if (deletesByPath.get(path)?.has(slug)) continue;
                 data.set(key(line, slug), { ...line, ref: { [slug]: ref } });
               }
             }
@@ -787,9 +779,14 @@ export class IndexBuilder {
     }
 
     for (const dir of emptiedDirs) {
-      if (await this.repository.exists(dir) &&
-          !(await this.repository.listFiles(dir)).length &&
-          !(await this.repository.exists(toI(dir))) &&
+      if (!(await this.repository.exists(dir))) continue;
+      let files: string[];
+      try {
+        files = await this.repository.listFiles(dir);
+      } catch {
+        continue;
+      }
+      if (!files.length && !(await this.repository.exists(toI(dir))) &&
           !(await this.repository.exists(toP(dir)))) {
         await this.repository.removeDir(dir);
       }
@@ -1032,7 +1029,7 @@ export class IndexBuilder {
   /**
    * Extract index field from SourceRecord.
    */
-  private extractIndexField(record: SourceRecord, rsc: RSC) {
+  private extractIndexField(record: SourceRecord, rsc: RSC, runCustomIndexers = true) {
     const indexFields = Object.keys(rsc.indexes ?? {});
     const values: Map<
       string,
@@ -1076,7 +1073,7 @@ export class IndexBuilder {
       }
     }
 
-    if (rsc.indexes && this.customIndexers) {
+    if (runCustomIndexers && rsc.indexes && this.customIndexers) {
       for (const [customName, _] of Object.entries(rsc.indexes)) {
         if (
           !Object.prototype.hasOwnProperty.call(

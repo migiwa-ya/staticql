@@ -55,7 +55,11 @@ export class R2Repository implements StorageRepository {
     const namespaceLength = this.buildKey("").length;
     const keys = await this.listKeys(this.buildKey(keyPrefix));
     const paths = keys.map((key) => key.slice(namespaceLength));
-    return (wildcard === -1 ? paths : paths.filter((path) => Resolver.sourceFilePatternTest(prefix, path))).sort();
+    if (wildcard !== -1) {
+      return paths.filter((path) => Resolver.sourceFilePatternTest(prefix, path)).sort();
+    }
+    const directory = prefix.endsWith("/") ? prefix : prefix + "/";
+    return paths.filter((path) => path === prefix || path.startsWith(directory)).sort();
   }
 
   private async listKeys(prefix: string): Promise<string[]> {

@@ -3,7 +3,7 @@ import { execFileSync } from "child_process";
 import type { DiffProvider, DiffLine } from "./index.js";
 
 function validateRef(ref: string): void {
-  if (!ref || ref.startsWith("-")) throw new Error("Invalid Git ref: " + ref);
+  if (ref.startsWith("-")) throw new Error("Invalid Git ref: " + ref);
 }
 
 export class GitDiffProvider implements DiffProvider {

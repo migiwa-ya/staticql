@@ -25,7 +25,7 @@ export class GitHubDiffProvider implements DiffProvider {
   }
 
   async diffLines(baseRef: string, headRef: string): Promise<DiffLine[]> {
-    const url = `https://api.github.com/repos/${this.repo}/compare/${baseRef}...${headRef}`;
+    const url = `https://api.github.com/repos/${this.repo}/compare/${encodeURIComponent(baseRef)}...${encodeURIComponent(headRef)}`;
     const res = await fetch(url, { headers: this.headers });
     const data = await res.json();
     if (!res.ok) {

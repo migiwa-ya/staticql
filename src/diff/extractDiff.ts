@@ -70,16 +70,16 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
     const { records: headRecs, isArray: headIsArray } = await parse(headText, ext);
     const { records: baseRecs, isArray: baseIsArray } = await parse(baseText, ext);
 
-    headRecs.forEach((rec) => {
-      if (!headIsArray || !rec.slug) {
-        rec.slug = Resolver.getSlugFromPath(rsc.pattern, filePathBase);
+    for (const { records, isArray } of [
+      { records: headRecs, isArray: headIsArray },
+      { records: baseRecs, isArray: baseIsArray },
+    ]) {
+      for (const rec of records) {
+        rec.slug = !isArray || rec.slug == null || rec.slug === ""
+          ? Resolver.getSlugFromPath(rsc.pattern, filePathBase)
+          : String(rec.slug);
       }
-    });
-    baseRecs.forEach((rec) => {
-      if (!baseIsArray || !rec.slug) {
-        rec.slug = Resolver.getSlugFromPath(rsc.pattern, filePathBase);
-      }
-    });
+    }
 
     if (stat === "A") headRecs.forEach((rec) => emit("A", rec, rsc));
     if (stat === "D") baseRecs.forEach((rec) => emit("D", rec, rsc));
@@ -146,7 +146,6 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
     )
       return;
 
-    // slug as String for src/Indexer.ts:getStatus
     fields["slug"] = rec.slug;
     if (oldFields) oldFields["slug"] = rec.slug;
 
