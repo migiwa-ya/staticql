@@ -144,7 +144,7 @@ export class IndexBuilder {
 
       const records = await this.buildRecords(rsc);
 
-      const fields = records.map((record) => this.extractIndexField(record, rsc));
+      const fields = records.map(({ record, original }) => this.extractIndexField(record, original, rsc));
       const prefixes = this.getPrefixIndexPathByResolvedRecords(fields, rsc);
 
       const entries = this.createIndexLines(fields, prefixes, rsc);
@@ -221,7 +221,7 @@ export class IndexBuilder {
       if (!index || !Object.hasOwn(ref ?? {}, field)) return [];
       return Promise.all(ref![field].map(async (prefix) => {
         const path = toI(index.dir, prefix);
-        return { path, rows: (await previousRows(path)).get(slug) ?? [] };
+        return { path, prefix, rows: (await previousRows(path)).get(slug) ?? [] };
       }));
     };
     const currentRecords = new Map<string, Map<string, Promise<SourceRecord | undefined>>>();
@@ -375,9 +375,18 @@ export class IndexBuilder {
         if (!isNotFoundError(error) && !isEnoent) throw error;
       }
     };
-    const removeIndexFile = async (path: string) => {
+    const removeGzipSibling = async (path: string) => {
+      if (touched.has(path)) return;
       const gzipPath = path + ".gz";
       if (await this.repository.exists(gzipPath)) await removeFile(gzipPath);
+    };
+    const writeIndexFile = async (path: string, data: string) => {
+      await removeGzipSibling(path);
+      await this.repository.writeFile(path, data);
+      touched.add(path);
+    };
+    const removeIndexFile = async (path: string) => {
+      await removeGzipSibling(path);
       await removeFile(path);
       touched.add(path);
       emptiedDirs.add(toParent(path));
@@ -585,10 +594,8 @@ export class IndexBuilder {
       const slugDir = rsc.indexes.slug?.dir;
       const updatedIndexFiles = new Map<string, PrefixIndexLine[]>();
       const updatedDictionaries = new Map<string, string>();
-      const recordStatuses = new Map<SourceRecord, "A" | "D">();
       const records = [...changedRows.get(rsc.name)!].map((row) => {
         const result = { ...row };
-        recordStatuses.set(result, deletedRows.has(row) ? "D" : "A");
         for (const [key, rel] of Object.entries(relations)) {
           const view = relationData.get(rsc.name)!.get(key)![
             deletedRows.has(row) ? "D" : "A"
@@ -613,28 +620,45 @@ export class IndexBuilder {
             );
           }
         }
-        return result;
+        return { record: result, original: row };
       });
 
+      const warnMissingCustomField = (field: string) => {
+        if (warnedCustomFields.has(field)) return;
+        this.logger?.warn?.(`[IndexBuilder] Cannot update custom index "${source}.${field}": no callback`);
+        warnedCustomFields.add(field);
+      };
+
+      // A diff without a callback may only contain the raw field values.
+      const isRawCustomDiff = (diff: DiffEntry | undefined, field: string, article?: SourceRecord) => {
+        if (!article || diff?.status !== "M" || !Object.hasOwn(diff.oldFields ?? {}, field)) return false;
+        const items = uniqueValues([diff.fields?.[field]]);
+        const articleValues = uniqueValues([resolveField(article, field)]);
+        return items.length === articleValues.length && items.every((value) => articleValues.includes(value));
+      };
+
       // Read preserved custom rows before deleting the previous index entries.
-      for (const row of records) {
-        if (recordStatuses.get(row) !== "A") continue;
-        const { slug } = row;
+      for (const { original } of records) {
+        if (deletedRows.has(original)) continue;
+        const { slug } = original;
+        const diff = diffMap.get(source)?.get(slug);
+        const article = addedRecords.get(source)?.get(slug);
         for (const field of missingCustomFields) {
-          const supplied = diffMap.get(source)?.get(slug)?.fields;
-          if (!Object.hasOwn(supplied ?? {}, field)) await previousFieldRows(rsc, slug, field);
+          if (!Object.hasOwn(diff?.fields ?? {}, field) || isRawCustomDiff(diff, field, article)) {
+            await previousFieldRows(rsc, slug, field);
+          }
         }
       }
 
       for (const status of ["D", "A"] as const) {
-        const statusRecords = records.filter((row) =>
-          recordStatuses.get(row) === status
+        const statusRecords = records.filter(({ original }) =>
+          deletedRows.has(original) === (status === "D")
         );
         if (!statusRecords.length) continue;
         const deletesByPath = new Map<string, Set<string>>();
         const previousPrefixes = new Map<string, Map<string, Set<string>>>();
         if (status === "D") {
-          for (const { slug } of statusRecords) {
+          for (const { original: { slug } } of statusRecords) {
             const previous = await previousRef(rsc, slug);
             if (!previous) continue;
 
@@ -652,39 +676,41 @@ export class IndexBuilder {
           }
         }
 
-        const fields = statusRecords.filter(({ slug }) => !previousPrefixes.has(slug))
-          .map((record) => this.extractIndexField(record, rsc, status === "A"));
+        const fields = statusRecords.filter(({ original }) => !previousPrefixes.has(original.slug))
+          .map(({ record, original }) => this.extractIndexField(record, original, rsc, status === "A"));
         const preservedRows: { path: string; slug: string; rows: PrefixIndexLine[] }[] = [];
         const preservedPrefixes = new Map<string, Map<string, Set<string>>>();
         if (status === "A" && missingCustomFields.length) {
           for (const { slug, values } of fields) {
             const direct = originalSlugsBySource.get(source)?.has(slug);
-            const diffFields = diffMap.get(source)?.get(slug)?.fields;
+            const diff = diffMap.get(source)?.get(slug);
+            const article = direct ? addedRecords.get(source)?.get(slug) : undefined;
             for (const field of missingCustomFields) {
               values.delete(field);
-              if (direct && diffFields && Object.hasOwn(diffFields, field)) {
-                const items = uniqueValues([diffFields[field]]);
+              let oldValues: Set<string> | undefined;
+              if (direct && diff?.fields && Object.hasOwn(diff.fields, field)) {
+                const items = uniqueValues([diff.fields[field]]);
                 if (items.length) values.set(field, new Set(items.map((value) => ({ value, refSlug: slug }))));
-                continue;
+                if (!isRawCustomDiff(diff, field, article)) continue;
+                oldValues = new Set(uniqueValues([diff.oldFields?.[field]]));
+              } else {
+                const articleValues = article ? uniqueValues([resolveField(article, field)]) : [];
+                if (articleValues.length) {
+                  values.set(field, new Set(articleValues.map((value) => ({ value, refSlug: slug }))));
+                  continue;
+                }
+                if (direct) warnMissingCustomField(field);
               }
-              const article = direct ? addedRecords.get(source)?.get(slug) : undefined;
-              const articleValues = article ? uniqueValues([resolveField(article, field)]) : [];
-              if (articleValues.length) {
-                values.set(field, new Set(articleValues.map((value) => ({ value, refSlug: slug }))));
-                continue;
-              }
-              const name = `${source}.${field}`;
-              if (direct && !warnedCustomFields.has(name)) {
-                this.logger?.warn?.(`[IndexBuilder] Cannot update custom index "${name}": no callback`);
-                warnedCustomFields.add(name);
-              }
-              const previous = await previousRef(rsc, slug);
-              const prefixes = Object.hasOwn(previous ?? {}, field) ? previous![field] : [];
-              if (!prefixes.length) continue;
-              if (!preservedPrefixes.has(slug)) preservedPrefixes.set(slug, new Map());
-              preservedPrefixes.get(slug)!.set(field, new Set(prefixes));
-              for (const { path, rows } of await previousFieldRows(rsc, slug, field)) {
-                preservedRows.push({ path, slug, rows });
+
+              for (const { path, prefix, rows } of await previousFieldRows(rsc, slug, field)) {
+                const kept = oldValues ? rows.filter((row) => !oldValues.has(row.v)) : rows;
+                if (oldValues && !kept.length) continue;
+                if (!preservedPrefixes.has(slug)) preservedPrefixes.set(slug, new Map());
+                const saved = preservedPrefixes.get(slug)!;
+                if (!saved.has(field)) saved.set(field, new Set());
+                saved.get(field)!.add(prefix);
+                preservedRows.push({ path, slug, rows: kept });
+                if (oldValues) warnMissingCustomField(field);
               }
             }
           }
@@ -693,8 +719,9 @@ export class IndexBuilder {
         for (const [slug, saved] of preservedPrefixes) {
           const computed = prefixes.get(slug)!;
           prefixes.set(slug, new Map(Object.keys(rsc.indexes).flatMap((field) => {
-            const fieldPrefixes = saved.get(field) ?? computed.get(field);
-            return fieldPrefixes ? [[field, fieldPrefixes]] : [];
+            const newPrefixes = computed.get(field);
+            const keptPrefixes = saved.get(field);
+            return newPrefixes || keptPrefixes ? [[field, new Set([...(newPrefixes ?? []), ...(keptPrefixes ?? [])])]] : [];
           })));
         }
         const entries = this.createIndexLines(fields, prefixes, rsc, status);
@@ -739,8 +766,7 @@ export class IndexBuilder {
           if (status === "D") updatedIndexFiles.set(path, lines);
           if (lines.length) {
             const raw = lines.map((line) => JSON.stringify(line)).join("\n");
-            await this.repository.writeFile(path, raw);
-            touched.add(path);
+            await writeIndexFile(path, raw);
           } else if (exists) {
             await removeIndexFile(path);
           }
@@ -773,8 +799,7 @@ export class IndexBuilder {
           if (!existing.size && exists) {
             await removeIndexFile(path);
           } else if (existing.size && updated !== raw) {
-            await this.repository.writeFile(path, updated);
-            touched.add(path);
+            await writeIndexFile(path, updated);
           }
         }
       }
@@ -866,7 +891,7 @@ export class IndexBuilder {
         }
       }
 
-      return result;
+      return { record: result, original: row };
     });
 
     return records;
@@ -1031,7 +1056,7 @@ export class IndexBuilder {
   /**
    * Extract index field from SourceRecord.
    */
-  private extractIndexField(record: SourceRecord, rsc: RSC, runCustomIndexers = true) {
+  private extractIndexField(record: SourceRecord, original: SourceRecord, rsc: RSC, runCustomIndexers = true) {
     const indexFields = Object.keys(rsc.indexes ?? {});
     const values: Map<
       string,
@@ -1059,9 +1084,14 @@ export class IndexBuilder {
         continue;
       }
 
-      let valueArr = resolveIndexValues(record, field, rsc.relations);
-      let valueSlugs = new Array(valueArr.length).fill(record.slug);
-      if (rsc.relations?.hasOwnProperty(ref)) {
+      const relation = rsc.relations?.[ref];
+      const isRawLocalKey = field === ref && relation &&
+        field === (isThroughRelation(relation) ? relation.sourceLocalKey : relation.localKey);
+      const valueArr = isRawLocalKey
+        ? resolveIndexValues(original, field, undefined)
+        : resolveIndexValues(record, field, rsc.relations);
+      let valueSlugs = new Array(valueArr.length).fill(original.slug);
+      if (!isRawLocalKey && rsc.relations?.hasOwnProperty(ref)) {
         valueSlugs = resolveField(record, `${ref}.slug`);
       }
 
@@ -1097,7 +1127,7 @@ export class IndexBuilder {
           for (const item of items) {
             if (item == null) continue;
             if (!values.has(customName)) values.set(customName, new Set());
-            values.get(customName)!.add({ value: String(item), refSlug: record.slug });
+            values.get(customName)!.add({ value: String(item), refSlug: original.slug });
           }
         } catch (e) {
           this.logger?.warn?.(
@@ -1107,6 +1137,6 @@ export class IndexBuilder {
       }
     }
 
-    return { slug: record.slug, values };
+    return { slug: original.slug, values };
   }
 }

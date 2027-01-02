@@ -109,7 +109,9 @@ export class ScriptRepository implements StorageRepository {
   }
 
   async listFiles(pattern: string): Promise<string[]> {
-    const source = this.resolver?.resolveAll().find((entry) => pattern.startsWith(entry.pattern));
+    const sources = this.resolver?.resolveAll() ?? [];
+    const source = sources.find((entry) => pattern === entry.pattern)
+      ?? sources.find((entry) => pattern.startsWith(entry.pattern));
     if (!source) return [];
 
     const entries = await this.readAllIndexes(`index/${source.name}.slug`);

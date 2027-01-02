@@ -230,15 +230,21 @@ function jsonSchemaToTypeString(
   schema: any,
   indexFields: Set<string> = new Set(),
   parentPath: string = "",
-  parenthesizeUnion = false
+  parenthesizeUnion = false,
+  indexed = false
 ): string {
-  if (!schema || typeof schema !== "object") return "any";
+  if (!schema || typeof schema !== "object") return indexed ? "Index<any>" : "any";
 
   const types: unknown[] = Array.isArray(schema.type) ? schema.type : [schema.type];
   const members = types.map((type) =>
     schemaTypeToString(type, schema, indexFields, parentPath)
   );
   const typeString = members.join(" | ") || "any";
+  if (indexed) {
+    if (!types.includes("null")) return `Index<${typeString}>`;
+    const nonNull = members.filter((_, i) => types[i] !== "null");
+    return nonNull.length ? `Index<${nonNull.join(" | ")}> | null` : "null";
+  }
   return parenthesizeUnion && members.length > 1 ? `(${typeString})` : typeString;
 }
 
@@ -277,12 +283,11 @@ function schemaTypeToString(
             const typeStr = jsonSchemaToTypeString(
               value,
               indexFields,
-              fullPath
+              fullPath,
+              false,
+              indexFields.has(fullPath)
             );
-            const finalTypeStr = indexFields.has(fullPath)
-              ? `Index<${typeStr}>`
-              : typeStr;
-            return `${propertyName(key)}${isRequired ? "" : "?"}: ${finalTypeStr}`;
+            return `${propertyName(key)}${isRequired ? "" : "?"}: ${typeStr}`;
           })
           .join("; ");
         return `{ ${fields} }`;

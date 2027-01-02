@@ -58,6 +58,16 @@ it("lists R2 keys beyond the first page", async () => {
   await expect(new R2Repository(bucketWithKeys(keys)).listFiles("p/")).resolves.toEqual([...keys].sort());
 });
 
+it.each([
+  ["", ["a.md", "p/x.md", "p/x2.md", "p/y.md"]],
+  ["p/x", ["p/x.md", "p/x2.md"]],
+])("lists R2 keys by prefix %j when there is no exact key", async (prefix, paths) => {
+  const repository = new R2Repository(bucketWithKeys([
+    "wiki/p/y.md", "wiki/p/x2.md", "wiki/a.md", "wiki/p/x.md", "wiki2/out.md",
+  ]), "wiki");
+  await expect(repository.listFiles(prefix)).resolves.toEqual(paths);
+});
+
 it("removes all R2 directory pages without touching neighbors", async () => {
   const neighbors = ["wiki/dir", "wiki/dir2/a.md", "dir/out.md"];
   const bucket = bucketWithKeys([...neighbors, ...Array.from({ length: 1002 }, (_, index) => `wiki/dir/${index}.md`)]);
@@ -117,17 +127,35 @@ it("keeps public glob matching segment-based while slug paths can span directori
 
 it("falls back from an empty source listing without listing the same repository twice", async () => {
   const fallback = new R2Repository(bucketWithKeys(["p/a.json"]));
-  const empty = new R2Repository(bucketWithKeys([]));
+  const empty = new R2Repository(bucketWithKeys(["p/a.json"]));
+  const list = vi.spyOn(empty, "listFiles").mockResolvedValue([]);
   const resolver = new Resolver({ p: { type: "json", pattern: "p/*.json", schema: {} } });
   const multi = new MultiRepository(fallback, { p: empty });
   multi.setResolver(resolver);
   await expect(multi.listFiles("p/*.json")).resolves.toEqual(["p/a.json"]);
 
-  const list = vi.spyOn(empty, "listFiles");
+  list.mockClear();
   const same = new MultiRepository(empty, { p: empty });
   same.setResolver(resolver);
   await expect(same.listFiles("p/*.json")).resolves.toEqual([]);
   expect(list).toHaveBeenCalledTimes(1);
+});
+
+it("checks fallback articles against the dedicated repository after an empty listing", async () => {
+  const fallback = new R2Repository(bucketWithKeys(["p/missing.md", "p/present.md", "p/unknown.md"]));
+  const dedicated = new R2Repository(bucketWithKeys(["p/present.md"]));
+  vi.spyOn(dedicated, "listFiles").mockResolvedValue([]);
+  const exists = dedicated.exists.bind(dedicated);
+  vi.spyOn(dedicated, "exists").mockImplementation(async (file) => {
+    if (file === "p/unknown.md") throw new Error("exists unavailable");
+    return exists(file);
+  });
+  const multi = new MultiRepository(fallback, { pages: dedicated });
+  multi.setResolver(new Resolver({ pages: { type: "markdown", pattern: "p/*.md", schema: {} } }));
+
+  for (const repository of [multi, multi.forSource("pages")]) {
+    await expect(repository.listFiles("p/*.md")).resolves.toEqual(["p/present.md", "p/unknown.md"]);
+  }
 });
 
 it.each(["p/sub/b.json", "index/p.slug/_prefixes.jsonl"])("routes reads of %s", async (file) => {

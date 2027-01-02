@@ -491,17 +491,7 @@ export class QueryBuilder<T extends SourceRecord, TIndexKey extends string> {
         targetData
       );
 
-      if (!Array.isArray(relValue)) {
-        return { ...row, [key]: relValue ?? (rel.type === "hasOneThrough" ? null : []) };
-      }
-
-      const seen = new Set<string>();
-      const matches = relValue.filter(({ slug }) => {
-        if (seen.has(slug)) return false;
-        seen.add(slug);
-        return true;
-      });
-      return { ...row, [key]: matches };
+      return { ...row, [key]: relValue };
     });
   }
 

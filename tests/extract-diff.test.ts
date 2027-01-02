@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, expectTypeOf, test, vi } from "vitest";
 import { extractDiff, type ExtractDiffOpts } from "../src/diff/extractDiff.js";
-import { GitDiffProvider } from "../src/diff/providers/index.js";
+import { GitDiffProvider, GitHubDiffProvider } from "../src/diff/providers/index.js";
 import type { DiffLine, DiffProvider } from "../src/diff/providers/index.js";
 import { ConsoleLogger, defineStaticQL, type StaticQLConfig } from "../src/index.js";
 import { FsRepository } from "../src/repository/FsRepository.js";
@@ -87,6 +87,9 @@ describe("extractDiff relative baseDir with an explicit Git provider", () => {
     ["in scripts with an empty baseDir", "repo/scripts", "repo", "", "site/g/a.md", "site/g/*.md"],
     ["in scripts with .", "repo/scripts", "repo", ".", "site/g/a.md", "site/g/*.md"],
     ["in scripts with ./", "repo/scripts", "repo", "./", "site/g/a.md", "site/g/*.md"],
+    ["in scripts with site at the provider root", "repo/scripts", "repo", "site", "site/g/a.md", "g/*.md"],
+    ["in scripts when both site directories exist", "repo/scripts", "repo", "site", "scripts/site/g/a.md", "g/*.md"],
+    ["in scripts when neither base directory exists", "repo/scripts", "repo", "missing", "scripts/missing/g/a.md", "g/*.md"],
     ["in scripts with site/../", "repo/scripts", "repo", "site/../", "site/g/a.md", "site/g/*.md"],
     ["above the provider at site/sub", "repo", "repo/site/sub", "site", "g/a.md", "sub/g/*.md"],
     ["at site/sub when its site exists", "repo", "repo/site/sub", "site", "site/g/a.md", "g/*.md"],
@@ -102,6 +105,9 @@ describe("extractDiff relative baseDir with an explicit Git provider", () => {
       ));
       if (scenario === "at site/sub when its site exists") {
         await mkdir(join(root, "repo/site/sub/site"));
+      }
+      if (scenario === "in scripts when both site directories exist") {
+        await mkdir(join(root, "repo/scripts/site"));
       }
       const diffProvider = new GitDiffProvider(join(root, providerDir));
       vi.spyOn(diffProvider, "diffLines").mockResolvedValue([{ status, path: filePath }]);
@@ -120,6 +126,32 @@ describe("extractDiff relative baseDir with an explicit Git provider", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+});
+
+test.each([
+  ["site", ["a"]],
+  ["./site/", ["a"]],
+  [".", ["site--a", "other--a", "site2--a"]],
+  ["", ["site--a", "other--a", "site2--a"]],
+  ["/site", ["site--a", "other--a", "site2--a"]],
+  ["../site", ["site--a", "other--a", "site2--a"]],
+])("scopes GitHub repository paths for baseDir %j", async (baseDir, slugs) => {
+  const fetch = vi.fn(async (url: string) => url.includes("/compare/")
+    ? Response.json({ files: ["site/a.md", "other/a.md", "site2/a.md"].map((filename) => ({
+      filename, status: "removed",
+    })) })
+    : new Response(markdown("ignored", "Title")));
+  vi.stubGlobal("fetch", fetch);
+  try {
+    await expect(extractDiff({
+      baseRef: "base", headRef: "head", baseDir,
+      config: { sources: { pages: { type: "markdown", pattern: "*.md", schema: {}, index: { title: {} } } } },
+      diffProvider: new GitHubDiffProvider({ repo: "owner/repo" }),
+    })).resolves.toEqual(slugs.map((slug) => entry("D", slug, "Title")));
+    expect(fetch).toHaveBeenCalledTimes(slugs.length + 1);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 describe("extractDiff slug consistency (#59)", () => {
@@ -435,7 +467,7 @@ test("emits an addition when empty Markdown gains content without indexing the e
       [{ status: "M", path: file }],
       new Map([["base:" + file, ""], ["head:" + file, markdown("ignored", "Title")]])
     ),
-  })).resolves.toEqual([{ ...entry("A", "a", "Title"), fields: { title: "title", slug: "a" } }]);
+  })).resolves.toEqual([{ ...entry("A", "a", "Title"), fields: { title: ["Title", "title"], slug: "a" } }]);
   expect(indexer).toHaveBeenCalledTimes(1);
 });
 
@@ -500,10 +532,69 @@ test("does not call the YAML custom indexer on the empty side of a modification"
       [{ status: "M", path: file }], new Map([["base:" + file, "title: Old"], ["head:" + file, ""]])
     ),
   })).resolves.toEqual([{
-    status: "M", source: "pages", slug: "a", fields: { title: [], slug: "a" }, oldFields: { slug: "a", title: "old" },
+    status: "M", source: "pages", slug: "a", fields: { title: [], slug: "a" }, oldFields: { slug: "a", title: ["Old", "old"] },
   }]);
   expect(indexer).toHaveBeenCalledTimes(1);
 });
+
+test.each(["with the callback", "after a JSON round-trip without the callback"])(
+  "matches a full rebuild when tags grow and aliases disappear %s",
+  async (mode) => {
+    const root = await mkdtemp(join(tmpdir(), "staticql-custom-tags-"));
+    try {
+      const repository = new FsRepository(root);
+      const config: StaticQLConfig = { sources: { pages: {
+        type: "json", pattern: "p/*.json", schema: {}, customIndex: { tags: {} },
+      } } };
+      const sql = defineStaticQL(config)({ repository });
+      const customIndexers = { "pages.tags": (rec: SourceRecord) => rec.aliases };
+      const file = "p/a.json";
+      const before = JSON.stringify({ tags: ["base"], aliases: [["base", "alias", [42, null]]] });
+      const after = JSON.stringify({ tags: ["base", "added"] });
+      const otherFile = "p/b.json";
+      const otherBefore = JSON.stringify({ tags: ["other"] });
+      const otherAfter = JSON.stringify({ tags: ["other", "added"] });
+      await repository.writeFile(file, before);
+      await repository.writeFile(otherFile, otherBefore);
+      await sql.saveIndexes(customIndexers);
+      await repository.writeFile(file, after);
+      await repository.writeFile(otherFile, otherAfter);
+      const changes = await extractDiff({
+        baseRef: "base", headRef: "head", baseDir: root, config, customIndexers,
+        diffProvider: new InMemoryDiffProvider(
+          [{ status: "M", path: file }, { status: "M", path: otherFile }],
+          new Map([[`base:${file}`, before], [`head:${file}`, after],
+            [`base:${otherFile}`, otherBefore], [`head:${otherFile}`, otherAfter]])
+        ),
+      });
+      expect(changes).toEqual([{
+        status: "M", source: "pages", slug: "a",
+        fields: { tags: ["base", "added"], slug: "a" },
+        oldFields: { tags: ["base", "alias", "42"], slug: "a" },
+      }, {
+        status: "M", source: "pages", slug: "b",
+        fields: { tags: ["other", "added"], slug: "b" },
+        oldFields: { tags: ["other"], slug: "b" },
+      }]);
+
+      if (mode === "with the callback") {
+        await sql.getIndexer(customIndexers).updateIndexesForFiles(changes);
+      } else {
+        await sql.getIndexer().updateIndexesForFiles(JSON.parse(JSON.stringify(changes)));
+      }
+      const snapshot = async () => {
+        const paths = await repository.listFiles("index/");
+        return Promise.all(paths.sort().map(async (path) => [path, await repository.readFile(path)]));
+      };
+      const incremental = await snapshot();
+      await repository.removeDir("index");
+      await sql.saveIndexes(customIndexers);
+      expect(incremental).toEqual(await snapshot());
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+);
 
 test.each([["undefined", undefined], ["null", null]])(
   "clears a custom index after JSON round-trip when the callback returns %s",

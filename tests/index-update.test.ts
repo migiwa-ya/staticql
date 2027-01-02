@@ -3,8 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { defineStaticQL, StaticQLConfig } from "../src/index.js";
 import { FsRepository } from "../src/repository/FsRepository.js";
+import { FetchRepository } from "../src/repository/FetchRepository.js";
 import { MultiRepository } from "../src/repository/MultiRepository.js";
 import { NotFoundError } from "../src/repository/errors.js";
 import { extractDiff } from "../src/diff/extractDiff.js";
@@ -275,6 +277,12 @@ it.each([true, false])("A6 cleans up touched gzip files with gzip enabled=%s", a
   expect(await repository.exists(orphan)).toBe(true);
   expect(await repository.exists("index/s.name/0062/_index.jsonl.gz")).toBe(true);
   expect(await repository.exists("index/s.name/_prefixes.jsonl.gz")).toBe(gzip);
+  if (gzip) {
+    for (const file of (await repository.listFiles("index/")).filter((file) => file.endsWith(".jsonl"))) {
+      const compressed = fs.readFileSync(path.join(root, file + ".gz"));
+      expect(gunzipSync(compressed).toString(), file).toBe(await repository.readFile(file));
+    }
+  }
 });
 
 it("A7 uses source-specific custom values and includes ordinary values in refs", async () => {
@@ -457,6 +465,49 @@ it("removes gzip siblings of deleted index files", async () => {
     { status: "D", source: "s", slug: "a", fields: { name: "a" } },
   ]);
   await expect(repository.exists(aIndex + ".gz")).resolves.toBe(false);
+});
+
+it("invalidates rewritten rows and prefix dictionaries for gzip-preferred readers", async () => {
+  const { root, repository, sql } = fixture();
+  const dictionary = "index/s.name/_prefixes.jsonl";
+  await repository.writeFile("s/one.json", '{"name":["a","b"]}');
+  await repository.writeFile("s/two.json", '{"name":"a"}');
+  await repository.writeFile("s/three.json", '{"name":"a"}');
+  await sql.saveIndexes();
+  for (const file of [aIndex, dictionary]) {
+    await repository.writeFile(file + ".gz", gzipSync(await repository.readFile(file)));
+  }
+
+  const remote = new FetchRepository("/", { preferGzip: true });
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const file = path.join(root, decodeURIComponent(String(input)));
+    if (!fs.existsSync(file)) return new Response(null, { status: 404 });
+    return new Response(fs.readFileSync(file));
+  });
+  const remoteIndexer = () => defineStaticQL(config)({ repository: remote }).getIndexer();
+  const search = async () => (await remoteIndexer().findExactIndexLines("s", "name", "a"))
+    .flatMap(({ ref }) => Object.keys(ref)).sort();
+
+  try {
+    expect(await search()).toEqual(["one", "three", "two"]);
+    expect(await remote.readFile(dictionary)).toBe("0061\n0062");
+    await repository.writeFile("s/one.json", '{"name":["a","c"]}');
+    await repository.writeFile("s/two.json", '{"name":"c"}');
+    const exists = vi.spyOn(repository, "exists");
+    await sql.getIndexer().updateIndexesForFiles([
+      { status: "M", source: "s", slug: "one" },
+      { status: "M", source: "s", slug: "two" },
+    ]);
+
+    expect.soft(await search()).toEqual(["one", "three"]);
+    expect.soft(await remote.readFile(dictionary)).toBe("0061\n0063");
+    for (const file of [aIndex, dictionary]) {
+      expect.soft(exists.mock.calls.filter(([checked]) => checked === file + ".gz")).toHaveLength(1);
+      expect.soft(fs.existsSync(path.join(root, file + ".gz"))).toBe(false);
+    }
+  } finally {
+    fetch.mockRestore();
+  }
 });
 
 it("skips empty directory cleanup if the repository cannot list directories", async () => {

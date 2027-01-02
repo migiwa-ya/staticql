@@ -25,6 +25,22 @@ interface BrowserHarness {
 let browser: BrowserHarness;
 const temporaryRoots: string[] = [];
 
+it("prefers the exact MDX pattern over the Markdown prefix", async () => {
+  const repository = new ScriptRepository("file:///mock/");
+  repository.setResolver(new SourceConfigResolver({
+    md: { type: "markdown", pattern: "p/*.md", schema: {} },
+    mdx: { type: "markdown", pattern: "p/*.mdx", schema: {} },
+  }));
+  repository.register("index/md.slug/_index.jsonl", JSON.stringify({ v: "alpha", ref: { alpha: 1 } }));
+  repository.register("index/mdx.slug/_index.jsonl", JSON.stringify({ v: "beta", ref: { beta: 1 } }));
+  repository.register("index/md.slug/_prefixes.jsonl", "");
+  repository.register("index/mdx.slug/_prefixes.jsonl", "");
+
+  await expect(repository.listFiles("p/*.mdx")).resolves.toEqual(["p/beta.mdx"]);
+  await expect(repository.listFiles("p/*.md")).resolves.toEqual(["p/alpha.md"]);
+  await expect(repository.listFiles("p/*.md-extra")).resolves.toEqual(["p/alpha.md-extra"]);
+});
+
 function installBrowserHarness(): BrowserHarness {
   const scripts: FakeScript[] = [];
   const errors = new Set<(event: ErrorEvent) => void>();

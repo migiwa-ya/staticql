@@ -2,7 +2,7 @@ import { realpath } from "node:fs/promises";
 import path from "path";
 import { parseByType } from "../parser/index.js";
 import { DiffEntry, StaticQLConfig, Validator } from "../index.js";
-import { GitDiffProvider, DiffProvider } from "./providers/index.js";
+import { GitDiffProvider, GitHubDiffProvider, DiffProvider } from "./providers/index.js";
 import {
   SourceConfigResolver as Resolver,
   ResolvedSourceConfig,
@@ -36,9 +36,19 @@ async function resolveDirectory(directory: string): Promise<string> {
 }
 
 async function resolveGitBaseDirectory(baseDir: string, providerDir: string, cwdBase: string): Promise<string> {
-  if (!isOutside(path.relative(providerDir, cwdBase), path.sep, path.isAbsolute)) return cwdBase;
-
   const providerBase = path.resolve(providerDir, baseDir);
+  const cwdBaseIsInside = !isOutside(path.relative(providerDir, cwdBase), path.sep, path.isAbsolute);
+  if (cwdBaseIsInside) {
+    if (providerBase === cwdBase) return cwdBase;
+    try {
+      return await realpath(cwdBase);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    const cwd = await resolveDirectory(process.cwd());
+    if (isOutside(path.relative(providerDir, cwd), path.sep, path.isAbsolute)) return cwdBase;
+  }
+
   try {
     return await realpath(providerBase);
   } catch (error) {
@@ -46,7 +56,8 @@ async function resolveGitBaseDirectory(baseDir: string, providerDir: string, cwd
     if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
   }
 
-  return isOutside(path.relative(cwdBase, providerDir), path.sep, path.isAbsolute) ? providerBase : cwdBase;
+  return !cwdBaseIsInside && isOutside(path.relative(cwdBase, providerDir), path.sep, path.isAbsolute)
+    ? providerBase : cwdBase;
 }
 
 function customRelativePath(filePath: string, baseDir: string): string {
@@ -94,6 +105,9 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
 
   /* -------- git diff -------- */
   const diffLines = await provider.diffLines(baseRef, headRef);
+  const githubBase = provider instanceof GitHubDiffProvider
+    ? path.posix.normalize(baseDir.replaceAll("\\", "/")).replace(/\/$/, "")
+    : "";
   let gitDirectories: [string, string] | undefined;
   if (provider instanceof GitDiffProvider) {
     const normalizedBase = path.normalize(baseDir);
@@ -117,6 +131,11 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
       const relative = path.relative(absoluteBase, path.resolve(providerDir, filePath));
       if (isOutside(relative, path.sep, path.isAbsolute)) continue;
       filePathBase = relative.split(path.sep).join("/");
+    } else if (githubBase && githubBase !== "." && !githubBase.startsWith("..")
+      && !path.isAbsolute(baseDir) && !path.posix.isAbsolute(githubBase)) {
+      const relative = path.posix.relative("/" + githubBase, "/" + filePath);
+      if (!relative || isOutside(relative, "/", path.posix.isAbsolute)) continue;
+      filePathBase = relative;
     } else {
       filePathBase = customRelativePath(filePath, baseDir);
     }
@@ -167,13 +186,18 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
     for (const key of Object.keys(rsc.indexes ?? {})) {
       const customKey = `${rsc.name}.${key}`;
       const customFn = runCustomIndexers ? customIndexers[customKey] : undefined;
+      const values = resolveField(rec, key);
 
       if (customFn) {
-        // customIndex
-        out[key] = customFn(rec) ?? [];
+        const customValue = customFn(rec);
+        if (values.length) {
+          const items = Array.isArray(customValue) ? customValue.flat(Infinity) : [customValue];
+          out[key] = [...new Set([...values, ...items.filter((item) => item != null).map(String)])];
+        } else {
+          out[key] = customValue ?? [];
+        }
       } else {
         // index / relation localKey
-        const values = resolveField(rec, key);
         if (!omitted.has(key) || values.length) out[key] = values;
       }
     }

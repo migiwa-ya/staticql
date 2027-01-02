@@ -37,6 +37,19 @@ function stubFetch(files: Record<string, string | { status: number }>) {
 }
 
 describe("FetchRepository.listFiles remote index reads", () => {
+  it("prefers the exact MDX pattern over the Markdown prefix", async () => {
+    stubFetch({ [rootIndex]: indexLine("alpha"), "/index/mdx.slug/_index.jsonl": indexLine("beta") });
+    const repo = new FetchRepository();
+    repo.setResolver(new SourceConfigResolver({
+      ...sourceConfig,
+      mdx: { ...sourceConfig.p, pattern: "p/*.mdx" },
+    }));
+
+    await expect(repo.listFiles("p/*.mdx")).resolves.toEqual(["p/beta.mdx"]);
+    await expect(repo.listFiles("p/*.md")).resolves.toEqual(["p/alpha.md"]);
+    await expect(repo.listFiles("p/*.md-extra")).resolves.toEqual(["p/alpha.md-extra"]);
+  });
+
   it.each([403, 503])("rejects when _index.jsonl responds with HTTP %s", async (status) => {
     stubFetch({ [rootIndex]: { status } });
 

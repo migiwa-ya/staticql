@@ -139,8 +139,17 @@ export class MultiRepository implements StorageRepository {
       if (paths.length) return paths;
       throw error;
     }
-    if (!paths.length) return fallback.listFiles(pattern);
-    return paths;
+    if (paths.length) return paths;
+
+    const candidates = await fallback.listFiles(pattern);
+    const present = await Promise.all(candidates.map(async (path) => {
+      try {
+        return await repo.exists(path);
+      } catch {
+        return true;
+      }
+    }));
+    return candidates.filter((_, index) => present[index]);
   }
 
   async readFile(path: string): Promise<string> {

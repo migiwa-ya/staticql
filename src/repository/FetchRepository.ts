@@ -92,7 +92,8 @@ export class FetchRepository implements StorageRepository {
    */
   async listFiles(pattern: string): Promise<string[]> {
     const allRSCs = this.resolver?.resolveAll() ?? [];
-    const rsc = allRSCs.find((r) => pattern.startsWith(r.pattern));
+    const rsc = allRSCs.find((r) => pattern === r.pattern)
+      ?? allRSCs.find((r) => pattern.startsWith(r.pattern));
     if (!rsc) return [];
 
     const indexDir = `index/${rsc.name}.slug`;

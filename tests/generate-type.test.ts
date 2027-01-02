@@ -150,6 +150,35 @@ describe("generate-types", () => {
     })).rejects.toThrow(/BlogPostsRecord/);
   });
 
+  it("requires a null check before calling toFixed on a nullable index field", async () => {
+    const generated = await generateFixture("nullable-index", {
+      pages: {
+        pattern: "p/*.json",
+        type: "json",
+        schema: {
+          type: "object",
+          required: ["score"],
+          properties: { score: { type: ["integer", "null"] } },
+        },
+        index: { score: {} },
+      },
+    });
+    const file = path.join(path.dirname(generated), "use.ts");
+    fs.writeFileSync(file, [
+      'import type { PagesRecord } from "./staticql-types.js";',
+      "declare const page: PagesRecord;",
+      "page.score.toFixed();",
+      "if (page.score !== null) page.score.toFixed();",
+    ].join("\n"));
+    const program = ts.createProgram([file], { noEmit: true, strict: true, types: [] });
+    const diagnostics = ts.getPreEmitDiagnostics(program);
+    expect(diagnostics.map((diagnostic) => ({
+      code: diagnostic.code,
+      line: diagnostic.file?.getLineAndCharacterOfPosition(diagnostic.start!).line,
+    }))).toEqual([{ code: 18047, line: 2 }]);
+    expect(fs.readFileSync(generated, "utf-8")).toMatch(/score: Index<number> \| null\b/);
+  });
+
   it("rejects colliding relation type names", async () => {
     const relation = { type: "hasOne", to: "posts", localKey: "slug", foreignKey: "slug" };
     await expect(generateFixture("relation-collision", {
