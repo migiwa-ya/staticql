@@ -1,15 +1,31 @@
-import { describe, it, expect, vi, beforeAll } from "vitest";
-import { defineStaticQL, StaticQLConfig } from "../src/index";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { fileURLToPath } from "url";
+import { defineStaticQL, type StaticQL, type StaticQLConfig } from "../src/index";
 import { FsRepository } from "../src/repository/FsRepository";
 import { HerbsRecord, RecipesRecord } from "./staticql-types";
 import staticqlConfig from "./staticql.config.json";
 
-const staticql = defineStaticQL(staticqlConfig as StaticQLConfig)({
-  repository: new FsRepository("tests/"),
-});
+let staticql: StaticQL;
+let root: string;
 
 beforeAll(async () => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "staticql-query-"));
+  fs.cpSync(fileURLToPath(new URL("./content", import.meta.url)), path.join(root, "content"), { recursive: true });
+  staticql = defineStaticQL(staticqlConfig as StaticQLConfig)({
+    repository: new FsRepository(root),
+  });
   await staticql.saveIndexes();
+});
+
+afterAll(() => {
+  if (root) fs.rmSync(root, { recursive: true, force: true });
+});
+
+it("writes query indexes into the temporary fixture", () => {
+  expect(fs.readdirSync(path.join(root, "index")).length).toBeGreaterThan(0);
 });
 
 describe("QueryBuilder where", () => {
