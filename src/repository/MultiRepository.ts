@@ -2,6 +2,10 @@ import { INDEX_PREFIX } from "../constants.js";
 import { StorageRepository } from "./StorageRepository.js";
 import { SourceConfigResolver } from "../SourceConfigResolver.js";
 
+function isIndexPath(path: string): boolean {
+  return path.startsWith(INDEX_PREFIX + "/") && path.endsWith(".jsonl");
+}
+
 /**
  * MultiRepository: Wraps multiple StorageRepository instances to route
  * read operations per source and write operations to a designated repository.
@@ -10,6 +14,7 @@ export class MultiRepository implements StorageRepository {
   private defaultRepository?: StorageRepository;
   private sourceRepositories?: Record<string, StorageRepository>;
   private writeRepository: StorageRepository;
+  private sourceViews = new Map<StorageRepository | undefined, Map<StorageRepository | undefined, StorageRepository>>();
   private resolver?: SourceConfigResolver;
 
   constructor(
@@ -46,7 +51,7 @@ export class MultiRepository implements StorageRepository {
   }
 
   private getReadRepositoryForPattern(pattern: string): StorageRepository {
-    if (this.resolver && this.sourceRepositories) {
+    if (!isIndexPath(pattern) && this.resolver && this.sourceRepositories) {
       for (const { name, pattern: sourcePattern } of this.resolver.resolveAll()) {
         if (sourcePattern === pattern) {
           const repo = this.sourceRepositories[name];
@@ -63,18 +68,13 @@ export class MultiRepository implements StorageRepository {
   }
 
   private getReadRepositoryForPath(path: string): StorageRepository {
-    if (!(path.startsWith(INDEX_PREFIX + "/") && path.endsWith(".jsonl")) &&
-        this.resolver && this.sourceRepositories) {
-      let sourceMatch: StorageRepository | undefined;
-      for (const { name, pattern } of this.resolver.resolveAll()) {
-        const repo = this.sourceRepositories[name];
-        if (!repo) continue;
-        if (SourceConfigResolver.patternTest(pattern, path)) return repo;
-        if (!sourceMatch && SourceConfigResolver.sourceFilePatternTest(pattern, path)) {
-          sourceMatch = repo;
-        }
-      }
-      if (sourceMatch) return sourceMatch;
+    if (!isIndexPath(path) && this.resolver && this.sourceRepositories) {
+      const sources = this.resolver.resolveAll();
+      const match = sources.find(({ pattern }) => SourceConfigResolver.patternTest(pattern, path))
+        ?? sources.find(({ pattern }) => SourceConfigResolver.sourceFilePatternTest(pattern, path));
+      const repo = match && Object.hasOwn(this.sourceRepositories, match.name)
+        ? this.sourceRepositories[match.name] : undefined;
+      if (repo) return repo;
     }
     if (this.defaultRepository) {
       return this.defaultRepository;
@@ -82,9 +82,49 @@ export class MultiRepository implements StorageRepository {
     throw new Error(`MultiRepository: no repository found for path: ${path}`);
   }
 
+  forSource(sourceName: string): StorageRepository {
+    const dedicated = this.sourceRepositories && Object.hasOwn(this.sourceRepositories, sourceName)
+      ? this.sourceRepositories[sourceName] : undefined;
+    const fallback = this.defaultRepository?.forSource?.(sourceName) ?? this.defaultRepository;
+    const selected = dedicated?.forSource?.(sourceName) ?? dedicated ?? fallback;
+    let views = this.sourceViews.get(selected);
+    if (!views) this.sourceViews.set(selected, views = new Map());
+    let view = views.get(fallback);
+    if (!view) {
+      const readFrom = (path: string) => {
+        const repo = isIndexPath(path) ? this.getReadRepositoryForPath(path) : selected;
+        if (!repo) throw new Error(`MultiRepository: no repository found for path: ${path}`);
+        return repo;
+      };
+      view = {
+        readFile: async (path) => readFrom(path).readFile(path),
+        openFileStream: async (path) => readFrom(path).openFileStream(path),
+        exists: async (path) => readFrom(path).exists(path),
+        listFiles: async (pattern) => {
+          const repo = isIndexPath(pattern) ? this.defaultRepository : selected;
+          if (!repo) throw new Error(`MultiRepository: no repository found for pattern: ${pattern}`);
+          return this.listWithFallback(repo, pattern, isIndexPath(pattern) ? undefined : fallback);
+        },
+        writeFile: (path, data) => this.writeFile(path, data),
+        removeFile: (path) => this.removeFile(path),
+        removeDir: (path) => this.removeDir(path),
+        setResolver: (resolver) => this.setResolver(resolver),
+      };
+      views.set(fallback, view);
+    }
+    return view;
+  }
+
   async listFiles(pattern: string): Promise<string[]> {
     const repo = this.getReadRepositoryForPattern(pattern);
-    const fallback = this.defaultRepository;
+    return this.listWithFallback(repo, pattern, this.defaultRepository);
+  }
+
+  private async listWithFallback(
+    repo: StorageRepository,
+    pattern: string,
+    fallback?: StorageRepository
+  ): Promise<string[]> {
     if (!fallback || repo === fallback) return repo.listFiles(pattern);
 
     let paths: string[];

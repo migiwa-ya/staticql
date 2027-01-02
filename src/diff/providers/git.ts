@@ -7,7 +7,9 @@ function validateRef(ref: string): void {
 }
 
 export class GitDiffProvider implements DiffProvider {
-  constructor(private baseDir: string) {}
+  private prefix?: string;
+
+  constructor(readonly baseDir: string) {}
 
   private runGit(args: string[]): string {
     return execFileSync("git", args, {
@@ -35,6 +37,7 @@ export class GitDiffProvider implements DiffProvider {
 
   async gitShow(rev: string, filePath: string): Promise<string> {
     validateRef(rev);
-    return this.runGit(["show", rev + ":./" + filePath, "--"]);
+    this.prefix ??= this.runGit(["rev-parse", "--show-prefix"]).replace(/\n$/, "");
+    return this.runGit(["show", rev + ":" + this.prefix + filePath, "--"]);
   }
 }

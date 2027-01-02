@@ -1,9 +1,13 @@
-import { resolve } from "node:path";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { describe, expect, test, vi } from "vitest";
 import { extractDiff } from "../src/diff/extractDiff.js";
+import { GitDiffProvider } from "../src/diff/providers/index.js";
 import type { DiffLine, DiffProvider } from "../src/diff/providers/index.js";
-import type { StaticQLConfig } from "../src/index.js";
-import { SourceConfigResolver } from "../src/SourceConfigResolver.js";
+import { ConsoleLogger, defineStaticQL, type StaticQLConfig } from "../src/index.js";
+import { FsRepository } from "../src/repository/FsRepository.js";
+import { SourceConfigResolver, type SourceRecord } from "../src/SourceConfigResolver.js";
 
 class InMemoryDiffProvider implements DiffProvider {
   constructor(
@@ -67,6 +71,46 @@ function modifiedEntry(slug: string, title: string, oldTitle: string) {
 function markdown(slug: string, title: string) {
   return `---\nslug: ${slug}\ntitle: ${title}\n---\nBody`;
 }
+
+describe("extractDiff relative baseDir with an explicit Git provider", () => {
+  test.each([
+    ["outside the repo with site", "outside", "repo", "site", "site/g/a.md", "g/*.md"],
+    ["outside the repo with .", "outside", "repo", ".", "site/g/a.md", "site/g/*.md"],
+    ["outside the repo with baseDir omitted", "outside", "repo", undefined, "site/g/a.md", "site/g/*.md"],
+    ["at the repo root", "repo", "repo", "site", "site/g/a.md", "g/*.md"],
+    ["at the repo parent with .", ".", "repo", ".", "site/g/a.md", "site/g/*.md"],
+    ["above the provider at site/sub", "repo", "repo/site/sub", "site", "g/a.md", "sub/g/*.md"],
+    ["at site/sub when its site exists", "repo", "repo/site/sub", "site", "site/g/a.md", "g/*.md"],
+    ["at the repo root when site/site exists", "repo", "repo/site", "site", "site/g/a.md", "site/g/*.md"],
+    ["outside the repo when site/site exists", "outside", "repo/site", "site", "site/g/a.md", "g/*.md"],
+    ["outside the repo when the base directory was deleted", "outside", "repo", "deleted", "deleted/g/a.md", "g/*.md"],
+  ])("resolves baseDir %s", async (scenario, cwd, providerDir, baseDir, filePath, pattern) => {
+    const root = await mkdtemp(join(tmpdir(), "staticql-git-base-dir-"));
+    const status = scenario.endsWith("was deleted") ? "D" : "A";
+    try {
+      await Promise.all(["outside", "repo/site/site", "repo/site/sub"].map((dir) =>
+        mkdir(join(root, dir), { recursive: true })
+      ));
+      if (scenario === "at site/sub when its site exists") {
+        await mkdir(join(root, "repo/site/sub/site"));
+      }
+      const diffProvider = new GitDiffProvider(join(root, providerDir));
+      vi.spyOn(diffProvider, "diffLines").mockResolvedValue([{ status, path: filePath }]);
+      vi.spyOn(diffProvider, "gitShow").mockResolvedValue(markdown("ignored", "Title"));
+      const mockCwd = vi.spyOn(process, "cwd").mockReturnValue(join(root, cwd));
+      try {
+        await expect(extractDiff({
+          baseRef: "base", headRef: "head", baseDir, diffProvider,
+          config: { sources: { pages: { type: "markdown", pattern, schema: {}, index: { title: {} } } } },
+        })).resolves.toEqual([entry(status, "a", "Title")]);
+      } finally {
+        mockCwd.mockRestore();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("extractDiff slug consistency (#59)", () => {
   test("(a) overrides an added Markdown slug with the path slug", async () => {
@@ -283,4 +327,170 @@ test("matches an absolute path from a custom diff provider relative to baseDir",
     baseRef: "base", headRef: "head", baseDir, diffProvider: provider,
     config: { sources: { pages: { type: "markdown", pattern: "p/*.md", schema: {}, index: { title: {} } } } },
   })).resolves.toEqual([modifiedEntry("sub--a", "New", "Old")]);
+});
+
+test("preserves existing custom index rows and warns when both callbacks are absent", async () => {
+  const root = await mkdtemp(join(tmpdir(), "staticql-custom-diff-"));
+  const repository = new FsRepository(root);
+  const logger = new ConsoleLogger("silent");
+  const warn = vi.spyOn(logger, "warn");
+  const config: StaticQLConfig = { sources: { pages: {
+    type: "json", pattern: "p/*.json", schema: {},
+    index: { title: {}, shared: {} }, customIndex: { length: {}, shared: {} },
+  } } };
+  const staticql = defineStaticQL(config)({ repository, options: { logger } });
+  const file = "p/a.json";
+  const before = '{"title":"Old","shared":"before"}';
+  const after = '{"title":"Newer","shared":"after"}';
+  const rowPath = "index/pages.length/004f/_index.jsonl";
+
+  try {
+    await repository.writeFile(file, before);
+    await staticql.saveIndexes({ "pages.length": (rec) => rec.title + "-length" });
+    const rows = await repository.readFile(rowPath);
+    expect(rows).toContain('"v":"Old-length"');
+    await repository.writeFile(file, after);
+
+    const changes = await extractDiff({
+      baseRef: "base", headRef: "head", baseDir: root, config,
+      diffProvider: new InMemoryDiffProvider(
+        [{ status: "M", path: file }],
+        new Map([["base:" + file, before], ["head:" + file, after]])
+      ),
+    });
+    await staticql.getIndexer().updateIndexesForFiles(changes);
+
+    expect(changes).toEqual([{
+      status: "M", source: "pages", slug: "a",
+      fields: { title: ["Newer"], shared: ["after"], slug: "a" },
+      oldFields: { title: ["Old"], shared: ["before"], slug: "a" },
+    }]);
+    expect(await repository.readFile(rowPath)).toContain('"v":"Old-length"');
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('custom index "pages.length": no callback'));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  [undefined, "p/a.md"],
+  [resolve("site"), "/p/a.md"],
+])("matches custom provider paths with baseDir %j and path %s", async (baseDir, file) => {
+  await expect(extractDiff({
+    baseRef: "base", headRef: "head",
+    ...(baseDir === undefined ? {} : { baseDir }),
+    config: { sources: { pages: {
+      type: "markdown", pattern: "p/*.md", schema: {}, index: { title: {} },
+    } } },
+    diffProvider: new InMemoryDiffProvider(
+      [{ status: "A", path: file }], new Map([["head:" + file, markdown("ignored", "Title")]])
+    ),
+  })).resolves.toEqual([entry("A", "a", "Title")]);
+});
+
+test("treats empty JSON files as absent", async () => {
+  const content = '{"title":"Title"}';
+  await expect(diff("M", "p/a.json", "p/*.json", "json", content, "")).resolves.toEqual([entry("A", "a", "Title")]);
+  await expect(diff("M", "p/a.json", "p/*.json", "json", "", content)).resolves.toEqual([entry("D", "a", "Title")]);
+  await expect(diff("D", "p/a.json", "p/*.json", "json", undefined, "")).resolves.toEqual([]);
+});
+
+test("treats an empty YAML base as absent", async () => {
+  await expect(diff("M", "p/a.yaml", "p/*.yaml", "yaml", "title: Title", ""))
+    .resolves.toEqual([entry("A", "a", "Title")]);
+  await expect(diff("D", "p/a.yaml", "p/*.yaml", "yaml", undefined, "")).resolves.toEqual([]);
+});
+
+test("emits empty Markdown additions and deletions with just the slug", async () => {
+  const file = "p/a.md";
+  for (const status of ["A", "D"] as const) {
+    const head = status === "A" ? "" : undefined;
+    const base = status === "D" ? "" : undefined;
+    await expect(diff(status, file, "p/*.md", "markdown", head, base)).resolves.toEqual([
+      { status, source: "pages", slug: "a", fields: { slug: "a" } },
+    ]);
+  }
+});
+
+test("emits an addition when empty Markdown gains content without indexing the empty base", async () => {
+  const file = "p/a.md";
+  const indexer = vi.fn((rec) => rec.title.toLowerCase());
+  await expect(extractDiff({
+    baseRef: "base", headRef: "head", baseDir: ".",
+    config: { sources: { pages: {
+      type: "markdown", pattern: "p/*.md", schema: {}, customIndex: { title: {} },
+    } } },
+    customIndexers: { "pages.title": indexer },
+    diffProvider: new InMemoryDiffProvider(
+      [{ status: "M", path: file }],
+      new Map([["base:" + file, ""], ["head:" + file, markdown("ignored", "Title")]])
+    ),
+  })).resolves.toEqual([{ ...entry("A", "a", "Title"), fields: { title: "title", slug: "a" } }]);
+  expect(indexer).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ["site", "/site/p/a.md"],
+  ["./site", "./site/x/../p/a.md"],
+  ["../site", "../site/p/a.md"],
+])("normalizes custom provider paths with baseDir %s and preserves gitShow path %s", async (baseDir, file) => {
+  const gitShow = vi.fn(async () => markdown("ignored", "Title"));
+  await expect(extractDiff({
+    baseRef: "base", headRef: "head", baseDir,
+    config: { sources: { pages: { type: "markdown", pattern: "p/*.md", schema: {}, index: { title: {} } } } },
+    diffProvider: { async diffLines() { return [{ status: "A", path: file }]; }, gitShow },
+  })).resolves.toEqual([entry("A", "a", "Title")]);
+  expect(gitShow).toHaveBeenCalledExactlyOnceWith("head", file);
+});
+
+test("emits callback-free custom fields on both sides when either side has a value", async () => {
+  const file = "p/a.json";
+  await expect(extractDiff({
+    baseRef: "base", headRef: "head",
+    config: { sources: { pages: {
+      type: "json", pattern: "p/*.json", schema: {}, customIndex: { title: {}, absent: {} },
+    } } },
+    diffProvider: new InMemoryDiffProvider(
+      [{ status: "M", path: file }], new Map([["base:" + file, '{"title":"Old"}'], ["head:" + file, "{}"]])
+    ),
+  })).resolves.toEqual([{
+    status: "M", source: "pages", slug: "a",
+    fields: { slug: "a", title: [] }, oldFields: { slug: "a", title: ["Old"] },
+  }]);
+});
+
+test("updates a callback-free custom index from the article when diff fields omit it", async () => {
+  const root = await mkdtemp(join(tmpdir(), "staticql-custom-field-"));
+  try {
+    const repository = new FsRepository(root);
+    const sql = defineStaticQL({ sources: { pages: {
+      type: "json", pattern: "p/*.json", schema: {}, customIndex: { title: {} },
+    } } })({ repository });
+    await repository.writeFile("p/a.json", '{"title":"Old"}');
+    await sql.saveIndexes();
+    await repository.writeFile("p/a.json", '{"title":"New"}');
+    await sql.getIndexer().updateIndexesForFiles([{ status: "M", source: "pages", slug: "a", fields: { slug: "a" } }]);
+    expect((await sql.from<SourceRecord, "title">("pages").where("title", "eq", "New").exec()).data).toMatchObject([{ slug: "a", title: "New" }]);
+    expect((await sql.from<SourceRecord, "title">("pages").where("title", "eq", "Old").exec()).data).toEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("does not call the YAML custom indexer on the empty side of a modification", async () => {
+  const file = "p/a.yaml";
+  const indexer = vi.fn((rec) => rec.title.toLowerCase());
+  await expect(extractDiff({
+    baseRef: "base", headRef: "head",
+    config: { sources: { pages: {
+      type: "yaml", pattern: "p/*.yaml", schema: {}, customIndex: { title: {} },
+    } } },
+    customIndexers: { "pages.title": indexer },
+    diffProvider: new InMemoryDiffProvider(
+      [{ status: "M", path: file }], new Map([["base:" + file, "title: Old"], ["head:" + file, ""]])
+    ),
+  })).resolves.toEqual([{
+    status: "M", source: "pages", slug: "a", fields: { slug: "a" }, oldFields: { slug: "a", title: "old" },
+  }]);
+  expect(indexer).toHaveBeenCalledTimes(1);
 });

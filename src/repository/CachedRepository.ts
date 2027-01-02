@@ -25,37 +25,55 @@ import type { StorageRepository } from "./StorageRepository.js";
  * ```
  */
 export class CachedRepository implements StorageRepository {
-  private gen = 0;
-  private initialization?: Promise<void>;
-  private cachedKeys = new Set<string>();
+  private state = {
+    gen: 0,
+    initialization: undefined as Promise<void> | undefined,
+    cachedKeys: new Set<string>(),
+  };
+  private readonly sourceViews = new WeakMap<StorageRepository, CachedRepository>();
+  private scope = "";
 
   constructor(
     private readonly inner: StorageRepository,
     private readonly cache: CacheProvider
   ) {}
 
+  forSource(sourceName: string): CachedRepository {
+    const inner = this.inner.forSource?.(sourceName) ?? this.inner;
+    if (inner === this.inner) return this;
+
+    let view = this.sourceViews.get(inner);
+    if (!view) {
+      view = new CachedRepository(inner, this.cache);
+      view.state = this.state;
+      view.scope = `source:${JSON.stringify(sourceName)}:`;
+      this.sourceViews.set(inner, view);
+    }
+    return view;
+  }
+
   private async ready(): Promise<number> {
-    this.initialization ??= (async () => {
-      this.gen = (await this.cache.get<number>("meta:gen")) ?? 0;
+    this.state.initialization ??= (async () => {
+      this.state.gen = (await this.cache.get<number>("meta:gen")) ?? 0;
     })();
-    await this.initialization;
-    return this.gen;
+    await this.state.initialization;
+    return this.state.gen;
   }
 
   private async cacheValue<T>(key: string, value: T, gen: number): Promise<void> {
     await this.cache.set(key, value);
-    if (this.gen !== gen) {
+    if (this.state.gen !== gen) {
       // A read begun before a mutation must not populate the current generation.
       await this.cache.delete(key);
     } else {
-      this.cachedKeys.add(key);
+      this.state.cachedKeys.add(key);
     }
   }
 
   private async invalidate(): Promise<void> {
-    const gen = ++this.gen;
-    const oldKeys = this.cachedKeys;
-    this.cachedKeys = new Set<string>();
+    const gen = ++this.state.gen;
+    const oldKeys = this.state.cachedKeys;
+    this.state.cachedKeys = new Set<string>();
     await this.cache.set("meta:gen", gen);
     await Promise.all([...oldKeys].map((key) => this.cache.delete(key)));
   }
@@ -84,7 +102,7 @@ export class CachedRepository implements StorageRepository {
 
   async readFile(path: string): Promise<string> {
     const gen = await this.ready();
-    const cacheKey = `file:${gen}:${path}`;
+    const cacheKey = `${this.scope}file:${gen}:${path}`;
 
     const cached = await this.cache.get<string>(cacheKey);
     if (cached !== undefined) return cached;
@@ -96,7 +114,7 @@ export class CachedRepository implements StorageRepository {
 
   async openFileStream(path: string): Promise<ReadableStream> {
     const gen = await this.ready();
-    const cacheKey = `file:${gen}:${path}`;
+    const cacheKey = `${this.scope}file:${gen}:${path}`;
 
     const cached = await this.cache.get<string>(cacheKey);
     let content: string;
@@ -119,7 +137,7 @@ export class CachedRepository implements StorageRepository {
 
   async exists(path: string): Promise<boolean> {
     const gen = await this.ready();
-    const cacheKey = `file:${gen}:${path}`;
+    const cacheKey = `${this.scope}file:${gen}:${path}`;
 
     // If content is already cached, we know it exists
     if (await this.cache.has(cacheKey)) {
@@ -131,7 +149,7 @@ export class CachedRepository implements StorageRepository {
 
   async listFiles(pattern: string): Promise<string[]> {
     const gen = await this.ready();
-    const cacheKey = `list:${gen}:${pattern}`;
+    const cacheKey = `${this.scope}list:${gen}:${pattern}`;
 
     const cached = await this.cache.get<string[]>(cacheKey);
     if (cached !== undefined) return cached;

@@ -1,7 +1,7 @@
 import { execFileSync } from "child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { expect, it, vi } from "vitest";
 import { extractDiff } from "../src/diff/extractDiff.js";
 import { GitDiffProvider } from "../src/diff/providers/index.js";
@@ -46,6 +46,34 @@ it("extracts Git changes relative to a repository subdirectory", async () => {
       fields: { name: ["New"], slug: "a" },
       oldFields: { name: ["Old"], slug: "a" },
     }]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps a repeated site directory relative to a symlinked Git work directory", async () => {
+  const root = mkdtempSync(join(tmpdir(), "staticql-git-nested-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+  try {
+    git("init", "--quiet", "--template=");
+    mkdirSync(join(root, "site/site/g"), { recursive: true });
+    writeFileSync(join(root, "site/site/g/a.json"), '{"name":"Old"}');
+    git("add", ".");
+    const baseRef = git("write-tree");
+    rmSync(join(root, "site/site/g/a.json"));
+    git("add", "-A");
+    const headRef = git("write-tree");
+    symlinkSync(join(root, "site"), join(root, "alias"), "dir");
+    for (const cwd of [root, join(root, "site"), join(root, "alias")]) {
+      await expect(extractDiff({
+        baseRef, headRef, baseDir: relative(process.cwd(), join(root, "site")),
+        diffProvider: new GitDiffProvider(cwd),
+        config: { sources: {
+          nested: { type: "json", pattern: "site/g/*.json", schema: {}, index: { name: {} } },
+          direct: { type: "json", pattern: "g/*.json", schema: {}, index: { name: {} } },
+        } },
+      })).resolves.toEqual([{ status: "D", source: "nested", slug: "a", fields: { slug: "a", name: ["Old"] } }]);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -12,15 +12,16 @@ afterEach(() => {
 it("passes Git arguments directly and rejects invalid refs before running Git", async () => {
   const provider = new GitDiffProvider(".");
   const file = "dir/a & b.md";
+  vi.mocked(execFileSync).mockReturnValue("");
   await provider.gitShow("topic/branch", file);
-  expect(execFileSync).toHaveBeenCalledWith("git", ["show", "topic/branch:./" + file, "--"], expect.objectContaining({ cwd: "." }));
+  expect(execFileSync).toHaveBeenCalledWith("git", ["show", "topic/branch:" + file, "--"], expect.objectContaining({ cwd: "." }));
   for (const ref of ["-flag"]) {
     await expect(provider.gitShow(ref, file)).rejects.toThrow();
     await expect(provider.diffLines(ref, "HEAD")).rejects.toThrow();
     await expect(provider.diffLines("main", ref)).rejects.toThrow();
   }
   expect(execSync).not.toHaveBeenCalled();
-  expect(execFileSync).toHaveBeenCalledTimes(1);
+  expect(execFileSync).toHaveBeenCalledTimes(2);
 });
 
 it("reads NUL-delimited Git paths and allows output over 1 MB", async () => {
@@ -32,7 +33,7 @@ it("reads NUL-delimited Git paths and allows output over 1 MB", async () => {
   const content = "x".repeat(1_200_000);
   vi.mocked(execSync).mockReturnValue('A\t"\\346\\227\\245.md"\n');
   vi.mocked(execFileSync).mockImplementation((_cmd, args, options) => {
-    if (!Array.isArray(args) || args[0] === "fetch") return "";
+    if (!Array.isArray(args) || args[0] === "fetch" || args[0] === "rev-parse") return "";
     const output = args[0] === "show" ? content : diff;
     const limit = (options as { maxBuffer?: number }).maxBuffer ?? 1024 * 1024;
     if (Buffer.byteLength(output) > limit) throw new Error("maxBuffer exceeded");
@@ -154,4 +155,20 @@ it("maps a GitHub rename without previous_filename to an addition", async () => 
   })));
   await expect(new GitHubDiffProvider({ repo: "org/repo" }).diffLines("main", "HEAD"))
     .resolves.toEqual([{ status: "A", path: "new.md" }]);
+});
+
+it("reads the Git working directory prefix only once per provider", async () => {
+  vi.mocked(execFileSync).mockImplementation((_command, args) =>
+    args?.[0] === "rev-parse" ? "site/\n" : "content"
+  );
+  const provider = new GitDiffProvider("site");
+
+  await provider.gitShow("base", "g/a.json");
+  await provider.gitShow("head", "g/a.json");
+
+  expect(vi.mocked(execFileSync).mock.calls.map(([, args]) => args)).toEqual([
+    ["rev-parse", "--show-prefix"],
+    ["show", "base:site/g/a.json", "--"],
+    ["show", "head:site/g/a.json", "--"],
+  ]);
 });

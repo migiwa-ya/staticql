@@ -667,6 +667,12 @@ export class IndexBuilder {
                 if (items.length) values.set(field, new Set(items.map((value) => ({ value, refSlug: slug }))));
                 continue;
               }
+              const article = direct ? addedRecords.get(source)?.get(slug) : undefined;
+              const articleValues = article ? uniqueValues([resolveField(article, field)]) : [];
+              if (articleValues.length) {
+                values.set(field, new Set(articleValues.map((value) => ({ value, refSlug: slug }))));
+                continue;
+              }
               const name = `${source}.${field}`;
               if (direct && !warnedCustomFields.has(name)) {
                 this.logger?.warn?.(`[IndexBuilder] Cannot update custom index "${name}": no callback`);

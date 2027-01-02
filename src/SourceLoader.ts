@@ -34,7 +34,8 @@ export class SourceLoader<T extends SourceRecord> {
    */
   async loadBySourceName(sourceName: string): Promise<T[]> {
     const rsc = this.resolver.resolveOne(sourceName);
-    const filePaths = await this.repository.listFiles(rsc.pattern);
+    const repository = this.repository.forSource?.(sourceName) ?? this.repository;
+    const filePaths = await repository.listFiles(rsc.pattern);
     const data: any[] = [];
 
     for (const filePath of filePaths) {
@@ -55,7 +56,8 @@ export class SourceLoader<T extends SourceRecord> {
     let rawContent: string;
 
     try {
-      rawContent = await this.repository.readFile(filePath);
+      const repository = this.repository.forSource?.(rsc.name) ?? this.repository;
+      rawContent = await repository.readFile(filePath);
     } catch {
       throw new Error(`Target Source [${filePath}] is not found.`);
     }
@@ -152,7 +154,8 @@ export class SourceLoader<T extends SourceRecord> {
     const cached = await this.cache.get<{ parsed: T; raw: string }>(cacheKey);
     if (cached) return cached;
 
-    const raw = await this.repository.readFile(filePath);
+    const repository = this.repository.forSource?.(rsc.name) ?? this.repository;
+    const raw = await repository.readFile(filePath);
     const parsed = await parseByType(rsc.type, { rawContent: raw });
 
     if (!Array.isArray(parsed) && typeof parsed === "object" && parsed !== null) {

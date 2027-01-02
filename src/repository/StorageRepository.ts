@@ -7,6 +7,9 @@ import { SourceConfigResolver as Resolver } from "../SourceConfigResolver.js";
  * various storage backends (e.g., local FS, R2, GitHub, etc.).
  */
 export interface StorageRepository {
+  /** Selects the repository view for a named source. */
+  forSource?(sourceName: string): StorageRepository;
+
   /**
    * Lists files matching a glob pattern or prefix.
    *

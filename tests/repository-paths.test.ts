@@ -2,8 +2,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { SourceConfigResolver as Resolver } from "../src/SourceConfigResolver.js";
+import { defineStaticQL } from "../src/index.js";
+import { SourceConfigResolver as Resolver, type SourceRecord } from "../src/SourceConfigResolver.js";
 import { FsRepository } from "../src/repository/FsRepository.js";
+import { CachedRepository } from "../src/repository/CachedRepository.js";
+import { InMemoryCacheProvider } from "../src/cache/InMemoryCacheProvider.js";
 import { MultiRepository } from "../src/repository/MultiRepository.js";
 import { R2Repository, type R2Bucket } from "../src/repository/R2Repository.js";
 
@@ -254,4 +257,153 @@ it("removes an R2 directory with repeated trailing slashes", async () => {
   await new R2Repository(bucket).removeDir("dir///");
 
   expect(bucket.keys).toEqual(["dir2/b.md"]);
+});
+
+it.each([
+  ["docs/blog/p.md", false, "default"],
+  ["docs/blog/p.md", true, "blog-repo"],
+  ["docs/sub/x.md", false, "docs-repo"],
+])("routes %s with a dedicated blog repository set to %s", async (file, dedicatedBlog, expected) => {
+  const fallback = new R2Repository(bucketWithKeys(["default/" + file]), "default");
+  const docs = new R2Repository(bucketWithKeys(["docs-repo/" + file]), "docs-repo");
+  const blog = new R2Repository(bucketWithKeys(["blog-repo/" + file]), "blog-repo");
+  const multi = new MultiRepository(fallback, dedicatedBlog ? { docs, blog } : { docs });
+  multi.setResolver(new Resolver({
+    docs: { type: "markdown", pattern: "docs/*.md", schema: {} },
+    blog: { type: "markdown", pattern: "docs/blog/*.md", schema: {} },
+  }));
+
+  await expect(multi.readFile(file)).resolves.toBe(expected + "/" + file);
+});
+
+it.each([
+  { docsPattern: "docs/**/*.md", dedicated: "docs", blogRepo: "default", other: "docs/x/y.md", otherRepo: "docs" },
+  { docsPattern: "docs/*.md", dedicated: "blog", blogRepo: "blog", other: "docs/a.md", otherRepo: "default" },
+  { docsPattern: "docs/**/*.md", dedicated: "both", blogRepo: "blog", other: "docs/x/y.md", otherRepo: "docs" },
+  { docsPattern: "docs/*.md", dedicated: "both", blogRepo: "blog", other: "docs/a.md", otherRepo: "docs" },
+])("routes direct reads in definition order with $docsPattern and dedicated $dedicated", async ({
+  docsPattern, dedicated, blogRepo, other, otherRepo,
+}) => {
+  const file = "docs/blog/p.md";
+  const repository = (prefix: string) =>
+    new R2Repository(bucketWithKeys([`${prefix}/${file}`, `${prefix}/${other}`]), prefix);
+  const docs = { type: "markdown", pattern: docsPattern, schema: {} };
+  const blog = { type: "markdown", pattern: "docs/blog/*.md", schema: {} };
+
+  for (const reverse of [false, true]) {
+    for (const queryFirst of [false, true]) {
+      const sources = reverse ? { blog, docs } : { docs, blog };
+      const multi = new MultiRepository(repository("default"), {
+        ...(dedicated !== "blog" && { docs: repository("docs") }),
+        ...(dedicated !== "docs" && { blog: repository("blog") }),
+      });
+      const sql = defineStaticQL({ sources })({ repository: multi });
+      if (queryFirst) await sql.from("blog").exec();
+
+      const context = `reverse=${reverse}, queryFirst=${queryFirst}`;
+      const firstRepo = !reverse && docsPattern === "docs/**/*.md" ? "docs" : blogRepo;
+      await expect(multi.readFile(file), context).resolves.toBe(`${firstRepo}/${file}`);
+      await expect(multi.readFile(other), context).resolves.toBe(`${otherRepo}/${other}`);
+    }
+  }
+});
+
+it.each([
+  { first: "docs/blog/p.md*", second: "docs/blog/p.md", file: "docs/blog/p.md", expected: "first" },
+  { first: "docs/**/*.md", second: "docs/blog/p*.md", file: "docs/blog/post/p.md", expected: "first" },
+  { first: "docs/*.md", second: "docs/**/*.md", file: "docs/blog/p.md", expected: "second" },
+  { first: "docs/**/*.md", second: "docs/*.md", file: "docs/p.md", expected: "first" },
+])("tries patternTest before the source listing match for $first and $second against $file", async ({ first, second, file, expected }) => {
+  const multi = new MultiRepository(undefined, {
+    first: new R2Repository(bucketWithKeys([`first/${file}`]), "first"),
+    second: new R2Repository(bucketWithKeys([`second/${file}`]), "second"),
+  });
+  multi.setResolver(new Resolver({
+    first: { type: "markdown", pattern: first, schema: {} },
+    second: { type: "markdown", pattern: second, schema: {} },
+  }));
+
+  await expect(multi.readFile(file)).resolves.toBe(`${expected}/${file}`);
+});
+
+it("uses the first matching repository before a later exact match", async () => {
+  const file = "docs/blog/p.md";
+  const multi = new MultiRepository(undefined, {
+    broad: new R2Repository(bucketWithKeys([`broad/${file}`]), "broad"),
+    blog: new R2Repository(bucketWithKeys([`blog/${file}`]), "blog"),
+  });
+  multi.setResolver(new Resolver({
+    broad: { type: "markdown", pattern: "docs/**/*.md", schema: {} },
+    exact: { type: "markdown", pattern: file, schema: {} },
+    blog: { type: "markdown", pattern: "docs/blog/*.md", schema: {} },
+  }));
+
+  await expect(multi.readFile(file)).resolves.toBe(`broad/${file}`);
+});
+
+it.each([false, true].flatMap((reverse) =>
+  [false, true].flatMap((dedicatedDocs) =>
+    [false, true].flatMap((dedicatedBlog) =>
+      ["docs/**/*.md", "docs/*/*.md", "docs/blog/*.md", "docs/blog/post.md"].map((docsPattern) =>
+        ({ reverse, dedicatedDocs, dedicatedBlog, docsPattern })
+      )
+    )
+  )
+))("uses named storage for save, exec and update ($docsPattern, order=$reverse, docs=$dedicatedDocs, blog=$dedicatedBlog)", async ({
+  reverse, dedicatedDocs, dedicatedBlog, docsPattern,
+}) => {
+  const root = await mkdtemp(join(tmpdir(), "staticql-named-storage-"));
+  try {
+    const file = "docs/blog/post.md";
+    const fallback = new FsRepository(join(root, "default"));
+    const docs = new FsRepository(join(root, "docs"));
+    const blog = new FsRepository(join(root, "blog"));
+    const entries = [[fallback, "Default"], [docs, "Docs"], [blog, "Blog"]] as const;
+    const write = (repo: FsRepository, title: string) =>
+      repo.writeFile(file, `---\ntitle: ${title}\n---\n`);
+    for (const [repo, title] of entries) await write(repo, title);
+
+    const config = (pattern: string) => ({ type: "markdown", pattern, schema: {}, index: { title: {} } });
+    const sources = reverse
+      ? { blog: config("docs/blog/*.md"), docs: config(docsPattern) }
+      : { docs: config(docsPattern), blog: config("docs/blog/*.md") };
+    const multi = new MultiRepository(fallback, {
+      ...(dedicatedDocs && { docs }), ...(dedicatedBlog && { blog }),
+    });
+    const sql = defineStaticQL({ sources })({ repository: multi });
+    const slug = Resolver.getSlugFromPath(docsPattern, file);
+    const expected = [
+      { source: "docs", slug, title: dedicatedDocs ? "Docs" : "Default" },
+      { source: "blog", slug: "post", title: dedicatedBlog ? "Blog" : "Default" },
+    ];
+    await sql.saveIndexes();
+    const check = async (suffix: string) => {
+      for (const { source, slug, title } of expected) {
+        const result = await sql.from<SourceRecord, "title">(source).where("title", "eq", title + suffix).exec();
+        expect(result.data).toMatchObject([{ slug, title: title + suffix }]);
+      }
+    };
+    await check("");
+    for (const [repo, title] of entries) await write(repo, title + "Updated");
+    await sql.getIndexer().updateIndexesForFiles(expected.map(({ source, slug, title }) => ({
+      source, slug, status: "M", oldFields: { title }, fields: { title: title + "Updated" },
+    })));
+    await check("Updated");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("isolates cached named reads and shares aliases of the same storage", async () => {
+  const file = "p/a.md";
+  const fallback = new R2Repository(bucketWithKeys(["default/" + file]), "default");
+  const dedicated = new R2Repository(bucketWithKeys(["dedicated/" + file]), "dedicated");
+  const multi = new MultiRepository(fallback, { a: dedicated, alias: dedicated });
+  const cached = new CachedRepository(multi, new InMemoryCacheProvider());
+  const read = vi.spyOn(dedicated, "readFile");
+  const scoped = (name: string) => cached.forSource?.(name) ?? cached;
+  await expect(scoped("a").readFile(file)).resolves.toBe("dedicated/" + file);
+  await expect(scoped("b").readFile(file)).resolves.toBe("default/" + file);
+  await expect(scoped("alias").readFile(file)).resolves.toBe("dedicated/" + file);
+  expect(read).toHaveBeenCalledTimes(1);
 });
