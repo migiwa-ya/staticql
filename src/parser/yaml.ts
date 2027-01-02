@@ -238,7 +238,7 @@ export function parseYAML({ rawContent }: { rawContent: string }): any {
       } else {
         const obj: Record<string, any> = {};
         parseMapping(obj, itemLine, marker[0].length, separator);
-        arr.push({ ...obj, ...parseBlock(marker[0].length) });
+        arr.push({ ...obj, ...parseBlock(marker[1].length + 2) });
       }
     }
     return arr;

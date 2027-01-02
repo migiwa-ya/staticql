@@ -13,7 +13,7 @@ it("passes Git arguments directly and rejects invalid refs before running Git", 
   const provider = new GitDiffProvider(".");
   const file = "dir/a & b.md";
   await provider.gitShow("topic/branch", file);
-  expect(execFileSync).toHaveBeenCalledWith("git", ["show", "topic/branch:" + file, "--"], expect.objectContaining({ cwd: "." }));
+  expect(execFileSync).toHaveBeenCalledWith("git", ["show", "topic/branch:./" + file, "--"], expect.objectContaining({ cwd: "." }));
   for (const ref of ["-flag"]) {
     await expect(provider.gitShow(ref, file)).rejects.toThrow();
     await expect(provider.diffLines(ref, "HEAD")).rejects.toThrow();
@@ -41,7 +41,7 @@ it("reads NUL-delimited Git paths and allows output over 1 MB", async () => {
   const provider = new GitDiffProvider(".");
   await expect(provider.diffLines("origin/main", "HEAD")).resolves.toEqual(entries);
   expect(execFileSync).toHaveBeenNthCalledWith(1, "git", ["fetch", "origin", "main"], expect.anything());
-  expect(execFileSync).toHaveBeenNthCalledWith(2, "git", ["diff", "--name-status", "-z", "--diff-filter=ADM", "--no-renames", "origin/main..HEAD", "--"], expect.anything());
+  expect(execFileSync).toHaveBeenNthCalledWith(2, "git", ["diff", "--name-status", "-z", "--diff-filter=ADM", "--no-renames", "--relative", "origin/main..HEAD", "--"], expect.anything());
   await expect(provider.gitShow("HEAD", file)).resolves.toBe(content);
 });
 
@@ -83,7 +83,7 @@ it.each([["HEAD~1", ""], ["", "HEAD"]])("passes empty comparison refs (%j, %j) t
   vi.mocked(execFileSync).mockReturnValue("");
   await expect(new GitDiffProvider(".").diffLines(base, head)).resolves.toEqual([]);
   expect(execFileSync).toHaveBeenLastCalledWith(
-    "git", ["diff", "--name-status", "-z", "--diff-filter=ADM", "--no-renames", base + ".." + head, "--"],
+    "git", ["diff", "--name-status", "-z", "--diff-filter=ADM", "--no-renames", "--relative", base + ".." + head, "--"],
     expect.anything()
   );
 });

@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { extractDiff } from "../src/diff/extractDiff.js";
 import {
   parseByType,
   registerParser,
@@ -152,3 +153,23 @@ async function waitForDirExists(
   }
   return false;
 }
+
+it("uses a registered custom parser for diff extraction", async () => {
+  const result = await extractDiff({
+    baseRef: "base",
+    headRef: "head",
+    baseDir: "",
+    config: { sources: { csv: {
+      type: "csv", pattern: "data/*.csv", schema: {}, index: { title: {} },
+    } } },
+    diffProvider: {
+      async diffLines() { return [{ status: "M", path: "data/rows.csv" }]; },
+      async gitShow(ref) { return `slug,title\nx,${ref === "head" ? "New" : "Old"}`; },
+    },
+  });
+  expect(result).toEqual([{
+    status: "M", source: "csv", slug: "x",
+    fields: { slug: "x", title: ["New"] },
+    oldFields: { slug: "x", title: ["Old"] },
+  }]);
+});

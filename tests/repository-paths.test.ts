@@ -149,3 +149,44 @@ it("lists only an exact R2 key and its directory descendants", async () => {
   await expect(repository.listFiles("tags.json")).resolves.toEqual(["tags.json", "tags.json/a"]);
   await expect(repository.listFiles("tags.json/")).resolves.toEqual(["tags.json/a"]);
 });
+
+it.each([false, true])("routes an overlapping nested path to its folder match (docs repository: %s)", async (dedicatedDocs) => {
+  const file = "docs/blog/post.md";
+  const fallback = new R2Repository(bucketWithKeys(["default/" + file]), "default");
+  const docs = new R2Repository(bucketWithKeys(["docs-repo/" + file]), "docs-repo");
+  const blog = new R2Repository(bucketWithKeys(["blog-repo/" + file]), "blog-repo");
+  const multi = new MultiRepository(fallback, dedicatedDocs ? { docs, blog } : { blog });
+  multi.setResolver(new Resolver({
+    docs: { type: "markdown", pattern: "docs/*.md", schema: {} },
+    blog: { type: "markdown", pattern: "docs/blog/*.md", schema: {} },
+  }));
+  await expect(multi.readFile(file)).resolves.toBe("blog-repo/" + file);
+});
+
+it.each(["files", "empty", "error"])("tries the default listing after a source error (%s)", async (outcome) => {
+  const file = "p/a.json";
+  const sourceError = new Error("Source listing failed");
+  const fallback = new R2Repository(bucketWithKeys(outcome === "files" ? [file] : []));
+  const source = new R2Repository(bucketWithKeys([]));
+  vi.spyOn(source, "listFiles").mockRejectedValue(sourceError);
+  const fallbackList = vi.spyOn(fallback, "listFiles");
+  if (outcome === "error") fallbackList.mockRejectedValue(new Error("Default listing failed"));
+  const multi = new MultiRepository(fallback, { p: source });
+  multi.setResolver(new Resolver({ p: { type: "json", pattern: "p/*.json", schema: {} } }));
+
+  const paths = multi.listFiles("p/*.json");
+  if (outcome === "files") await expect(paths).resolves.toEqual([file]);
+  else await expect(paths).rejects.toBe(sourceError);
+  expect(fallbackList).toHaveBeenCalledWith("p/*.json");
+});
+
+it("resolves every source in definition order after resolving one source", () => {
+  const resolver = new Resolver({
+    p: { type: "json", pattern: "p/*.json", schema: {} },
+    g: { type: "json", pattern: "g/*.json", schema: {} },
+  });
+  const g = resolver.resolveOne("g");
+  const all = resolver.resolveAll();
+  expect(all.map(({ name }) => name)).toEqual(["p", "g"]);
+  expect(all[1]).toBe(g);
+});

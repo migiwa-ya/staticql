@@ -22,7 +22,7 @@ export class GitDiffProvider implements DiffProvider {
     validateRef(headRef);
     this.runGit(["fetch", "origin", "main"]);
     const output = this.runGit([
-      "diff", "--name-status", "-z", "--diff-filter=ADM", "--no-renames",
+      "diff", "--name-status", "-z", "--diff-filter=ADM", "--no-renames", "--relative",
       baseRef + ".." + headRef, "--",
     ]);
     const fields = output.split("\0");
@@ -35,6 +35,6 @@ export class GitDiffProvider implements DiffProvider {
 
   async gitShow(rev: string, filePath: string): Promise<string> {
     validateRef(rev);
-    return this.runGit(["show", rev + ":" + filePath, "--"]);
+    return this.runGit(["show", rev + ":./" + filePath, "--"]);
   }
 }

@@ -54,15 +54,7 @@ export class SourceConfigResolver {
    * Resolves all sources and returns the enriched configurations.
    */
   resolveAll(): ResolvedSourceConfig[] {
-    if (Object.values(this.cache).length !== 0) {
-      return Object.values(this.cache);
-    }
-
-    for (const [name] of Object.entries(this.sources)) {
-      this.cache[name] = this.resolveOne(name);
-    }
-
-    return Object.values(this.cache);
+    return Object.keys(this.sources).map((name) => this.resolveOne(name));
   }
 
   /**

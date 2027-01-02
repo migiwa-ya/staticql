@@ -453,3 +453,8 @@ test("S1 keeps a quoted __proto__ key as an own property", () => {
   expect(parseYAML({ rawContent: '- name: test\n  "__proto__": "value"' }))
     .toEqual([{ name: "test", ["__proto__"]: "value" }]);
 });
+
+test("keeps all sequence items after a less-indented mapping key", () => {
+  expect(parseYAML({ rawContent: "-  name: a\n  v: 1\n- name: b\n  v: 2\n" }))
+    .toEqual([{ name: "a", v: 1 }, { name: "b", v: 2 }]);
+});

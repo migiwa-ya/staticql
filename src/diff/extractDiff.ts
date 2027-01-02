@@ -33,57 +33,58 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
   /* -------- helpers -------- */
   const parse = async (
     text: string | null,
-    ext: string
-  ): Promise<{ records: any[]; isArray: boolean }> => {
-    const type = ext === ".md" ? "markdown"
-      : ext === ".yaml" || ext === ".yml" ? "yaml"
-      : ext === ".json" ? "json" : null;
-    if (!text || !type) return { records: [], isArray: false };
+    type: string,
+    pathSlug: string
+  ): Promise<any[]> => {
+    if (text == null) return [];
 
     const parsed = await parseByType(type, { rawContent: text });
-    return { records: asArray(parsed), isArray: Array.isArray(parsed) };
+    const isArray = Array.isArray(parsed);
+    return asArray(parsed).map((rec) => ({
+      ...rec,
+      slug: !isArray || rec.slug == null || rec.slug === "" ? pathSlug : String(rec.slug),
+    }));
   };
 
   /* -------- git diff -------- */
   const diffLines = await provider.diffLines(baseRef, headRef);
+  // GitDiffProvider already reports paths relative to its working directory.
+  const relativeBaseDir = provider instanceof GitDiffProvider || path.isAbsolute(opts.baseDir)
+    ? "."
+    : path.posix.normalize(opts.baseDir).replace(/^\.\//, "").replace(/\/$/, "");
+  const baseDirPrefix = relativeBaseDir && relativeBaseDir !== "." ? `${relativeBaseDir}/` : "";
 
   /* -------- main loop ------- */
   for (const { status: stat, path: filePath } of diffLines) {
-    const filePathBase = Resolver.extractBaseDir(
-      filePath.replace(/\/$/, "").replace(`${opts.baseDir}`, "")
-    ).replace(/^\//, "");
+    let filePathBase = (path.isAbsolute(filePath)
+      ? path.relative(opts.baseDir || ".", filePath).split(path.sep).join("/")
+      : filePath).replace(/\/$/, "");
+    if (baseDirPrefix && filePath.startsWith(baseDirPrefix)) {
+      filePathBase = filePathBase.slice(baseDirPrefix.length);
+    }
 
-    const rsc = resolved.find((s) => {
-      return Resolver.sourceFilePatternTest(s.pattern, filePathBase);
-    });
+    const sources = resolved.filter((s) => Resolver.sourceFilePatternTest(s.pattern, filePathBase));
+    if (!sources.length) continue;
 
-    if (!rsc) continue;
-
-    const ext = path.extname(filePath).toLowerCase();
-    const headText: string | null = ["A", "M"].includes(stat)
+    const headText = stat === "A" || stat === "M"
       ? await provider.gitShow(headRef, filePath)
       : null;
-    const baseText: string | null = ["D", "M"].includes(stat)
+    const baseText = stat === "D" || stat === "M"
       ? await provider.gitShow(baseRef, filePath)
       : null;
 
-    const { records: headRecs, isArray: headIsArray } = await parse(headText, ext);
-    const { records: baseRecs, isArray: baseIsArray } = await parse(baseText, ext);
+    for (const rsc of sources) {
+      const slug = Resolver.getSlugFromPath(rsc.pattern, filePathBase);
+      const headRecs = await parse(headText, rsc.type, slug);
+      const baseRecs = await parse(baseText, rsc.type, slug);
 
-    for (const { records, isArray } of [
-      { records: headRecs, isArray: headIsArray },
-      { records: baseRecs, isArray: baseIsArray },
-    ]) {
-      for (const rec of records) {
-        rec.slug = !isArray || rec.slug == null || rec.slug === ""
-          ? Resolver.getSlugFromPath(rsc.pattern, filePathBase)
-          : String(rec.slug);
+      if (stat === "A") headRecs.forEach((rec) => emit("A", rec, rsc));
+      if (stat === "D") baseRecs.forEach((rec) => emit("D", rec, rsc));
+      if (stat === "M") {
+        const becameEmpty = rsc.type === "markdown" && headText === "" && baseText !== "";
+        processModified(headRecs, baseRecs, rsc, becameEmpty);
       }
     }
-
-    if (stat === "A") headRecs.forEach((rec) => emit("A", rec, rsc));
-    if (stat === "D") baseRecs.forEach((rec) => emit("D", rec, rsc));
-    if (stat === "M") processModified(headRecs, baseRecs, rsc);
   }
 
   return results;
@@ -134,7 +135,8 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
     status: "A" | "D" | "M",
     rec: any,
     rsc: ResolvedSourceConfig,
-    oldRec?: any
+    oldRec?: any,
+    becameEmpty = false
   ) {
     const fields = buildFields(rec, rsc);
     const oldFields = oldRec ? buildFields(oldRec, rsc) : undefined;
@@ -142,6 +144,7 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
     if (
       status === "M" &&
       oldRec &&
+      !becameEmpty &&
       JSON.stringify(fields) === JSON.stringify(oldFields)
     )
       return;
@@ -161,7 +164,8 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
   function processModified(
     head: any[],
     base: any[],
-    rsc: ResolvedSourceConfig
+    rsc: ResolvedSourceConfig,
+    becameEmpty: boolean
   ) {
     const hm = new Map(head.map((r) => [r.slug, r]));
     const bm = new Map(base.map((r) => [r.slug, r]));
@@ -169,6 +173,6 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
     for (const s of hm.keys()) if (!bm.has(s)) emit("A", hm.get(s), rsc);
     for (const s of bm.keys()) if (!hm.has(s)) emit("D", bm.get(s), rsc);
     for (const s of hm.keys())
-      if (bm.has(s)) emit("M", hm.get(s), rsc, bm.get(s));
+      if (bm.has(s)) emit("M", hm.get(s), rsc, bm.get(s), becameEmpty);
   }
 }

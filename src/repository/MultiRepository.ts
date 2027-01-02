@@ -65,15 +65,16 @@ export class MultiRepository implements StorageRepository {
   private getReadRepositoryForPath(path: string): StorageRepository {
     if (!(path.startsWith(INDEX_PREFIX + "/") && path.endsWith(".jsonl")) &&
         this.resolver && this.sourceRepositories) {
+      let sourceMatch: StorageRepository | undefined;
       for (const { name, pattern } of this.resolver.resolveAll()) {
-        if (SourceConfigResolver.sourceFilePatternTest(pattern, path)) {
-          const repo = this.sourceRepositories[name];
-          if (repo) {
-            return repo;
-          }
-          break;
+        const repo = this.sourceRepositories[name];
+        if (!repo) continue;
+        if (SourceConfigResolver.patternTest(pattern, path)) return repo;
+        if (!sourceMatch && SourceConfigResolver.sourceFilePatternTest(pattern, path)) {
+          sourceMatch = repo;
         }
       }
+      if (sourceMatch) return sourceMatch;
     }
     if (this.defaultRepository) {
       return this.defaultRepository;
@@ -83,10 +84,22 @@ export class MultiRepository implements StorageRepository {
 
   async listFiles(pattern: string): Promise<string[]> {
     const repo = this.getReadRepositoryForPattern(pattern);
-    const paths = await repo.listFiles(pattern);
-    if (!paths.length && this.defaultRepository && repo !== this.defaultRepository) {
-      return this.defaultRepository.listFiles(pattern);
+    const fallback = this.defaultRepository;
+    if (!fallback || repo === fallback) return repo.listFiles(pattern);
+
+    let paths: string[];
+    try {
+      paths = await repo.listFiles(pattern);
+    } catch (error) {
+      try {
+        paths = await fallback.listFiles(pattern);
+      } catch {
+        throw error;
+      }
+      if (paths.length) return paths;
+      throw error;
     }
+    if (!paths.length) return fallback.listFiles(pattern);
     return paths;
   }
 

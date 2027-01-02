@@ -175,3 +175,52 @@ test.each([
   expect(await diff("A", filePath, pattern, "markdown", markdown("custom", "Title")))
     .toEqual(listed ? [entry("A", slug, "Title")] : []);
 });
+
+test.each(["docs/*.md", "docs/**/*.md"])("emits all overlapping sources in either definition order for %s", async (pattern) => {
+  const path = "docs/blog/post.md";
+  const docs = { type: "markdown", pattern, schema: {}, index: { title: {} } };
+  const blog = { ...docs, pattern: "docs/blog/*.md" };
+  const provider = new InMemoryDiffProvider(
+    [{ status: "M", path }],
+    new Map([
+      [`head:${path}`, markdown("ignored", "New")],
+      [`base:${path}`, markdown("ignored", "Old")],
+    ])
+  );
+  const expected = [
+    { ...modifiedEntry("post", "New", "Old"), source: "blog" },
+    { ...modifiedEntry("blog--post", "New", "Old"), source: "docs" },
+  ];
+
+  for (const sources of [{ docs, blog }, { blog, docs }]) {
+    const result = await extractDiff({
+      baseRef: "base", headRef: "head", baseDir: "", config: { sources }, diffProvider: provider,
+    });
+    expect(result.sort((a, b) => a.source.localeCompare(b.source))).toEqual(expected);
+  }
+});
+
+test("uses the declared Markdown parser for MDX changes", async () => {
+  expect(await diff("M", "content/x.mdx", "content/*.mdx", "markdown",
+    markdown("ignored", "New"), markdown("ignored", "Old")))
+    .toEqual([modifiedEntry("x", "New", "Old")]);
+});
+
+test.each(["content", "./content", "content/", "site/../content"])(
+  "strips repository path prefixes on directory boundaries for baseDir %s",
+  async (baseDir) => {
+    const filePath = "content/p/a.md";
+    const provider = new InMemoryDiffProvider(
+      [{ status: "M", path: filePath }, { status: "A", path: "content2/p/b.md" }],
+      new Map([
+        [`head:${filePath}`, markdown("a", "New")],
+        [`base:${filePath}`, markdown("a", "Old")],
+      ])
+    );
+
+    await expect(extractDiff({
+      baseRef: "base", headRef: "head", baseDir, diffProvider: provider,
+      config: { sources: { pages: { type: "markdown", pattern: "p/*.md", schema: {}, index: { title: {} } } } },
+    })).resolves.toEqual([modifiedEntry("a", "New", "Old")]);
+  }
+);
