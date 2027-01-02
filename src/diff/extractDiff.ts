@@ -108,7 +108,6 @@ function sameArticle(record: unknown, previous: unknown): boolean {
     breakLength: Infinity,
     compact: true,
     customInspect: false,
-    getters: true,
     sorted: false,
   };
   try {
@@ -309,7 +308,7 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
       oldRec &&
       !becameEmpty &&
       (compareArticles.has(rsc.name)
-        ? sameBody && sameArticle(rec, oldRec)
+        ? sameBody && sameArticle(rec, oldRec) && sameArticle(fields, oldFields)
         : JSON.stringify(fields) === JSON.stringify(oldFields))
     )
       return;

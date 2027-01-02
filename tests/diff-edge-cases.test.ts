@@ -215,3 +215,65 @@ it("extracts a custom index change from a nested getter", async () => {
       oldFields: { slug: "a", label: "Old" } },
   ]);
 });
+
+it("emits changes without evaluating an unused getter", async () => {
+  let getterCalls = 0;
+  registerParser("unused-getter-json", ({ rawContent }) => {
+    const { title } = JSON.parse(String(rawContent));
+    return {
+      title,
+      meta: {
+        get preview() {
+          getterCalls++;
+          const preview = Promise.reject(new Error("preview unavailable"));
+          // Keep the call count as the regression signal.
+          void preview.catch(() => {});
+          return preview;
+        },
+      },
+    };
+  });
+  expect(await diff(".", fixtureProvider([
+    { status: "M", path: "posts/a.json", before: '{"title":"Old"}', after: '{"title":"New"}' },
+  ]), {
+    config: { sources: {
+      posts: { ...config.sources.posts, type: "unused-getter-json", index: {}, customIndex: { label: {} } },
+    } },
+    customIndexers: { "posts.label": (row) => row.title },
+  })).toEqual([
+    { source: "posts", status: "M", slug: "a", fields: { slug: "a", label: "New" },
+      oldFields: { slug: "a", label: "Old" } },
+  ]);
+  expect(getterCalls).toBe(0);
+});
+
+it("emits changes only when the custom index value from a class getter differs", async () => {
+  class Meta {
+    #value: bigint;
+
+    constructor(value: bigint) {
+      this.#value = value;
+    }
+
+    get value() {
+      return this.#value;
+    }
+  }
+
+  registerParser("class-getter-json", ({ rawContent }) => {
+    const { value } = JSON.parse(String(rawContent));
+    return { meta: new Meta(BigInt(value)) };
+  });
+  expect(await diff(".", fixtureProvider([
+    { status: "M", path: "posts/a.json", before: '{"value":"1"}', after: '{"value":"2"}' },
+    { status: "M", path: "posts/b.json", before: '{"value":"1"}', after: '{ "value": "1" }' },
+  ]), {
+    config: { sources: {
+      posts: { ...config.sources.posts, type: "class-getter-json", index: {}, customIndex: { label: {} } },
+    } },
+    customIndexers: { "posts.label": (row) => row.meta.value },
+  })).toEqual([
+    { source: "posts", status: "M", slug: "a", fields: { slug: "a", label: 2n },
+      oldFields: { slug: "a", label: 1n } },
+  ]);
+});
