@@ -6,24 +6,24 @@ function validateRef(ref: string): void {
   if (ref.startsWith("-")) throw new Error("Invalid Git ref: " + ref);
 }
 
+const prefixes = new WeakMap<GitDiffProvider, string>();
+
+function runGit(baseDir: string, args: string[]): string {
+  return execFileSync("git", args, {
+    encoding: "utf8",
+    cwd: baseDir,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+}
+
 export class GitDiffProvider implements DiffProvider {
-  private prefix?: string;
-
   constructor(readonly baseDir: string) {}
-
-  private runGit(args: string[]): string {
-    return execFileSync("git", args, {
-      encoding: "utf8",
-      cwd: this.baseDir,
-      maxBuffer: 64 * 1024 * 1024,
-    });
-  }
 
   async diffLines(baseRef: string, headRef: string): Promise<DiffLine[]> {
     validateRef(baseRef);
     validateRef(headRef);
-    this.runGit(["fetch", "origin", "main"]);
-    const output = this.runGit([
+    runGit(this.baseDir, ["fetch", "origin", "main"]);
+    const output = runGit(this.baseDir, [
       "diff", "--name-status", "-z", "--diff-filter=ADM", "--no-renames", "--relative",
       baseRef + ".." + headRef, "--",
     ]);
@@ -37,7 +37,11 @@ export class GitDiffProvider implements DiffProvider {
 
   async gitShow(rev: string, filePath: string): Promise<string> {
     validateRef(rev);
-    this.prefix ??= this.runGit(["rev-parse", "--show-prefix"]).replace(/\n$/, "");
-    return this.runGit(["show", rev + ":" + this.prefix + filePath, "--"]);
+    let prefix = prefixes.get(this);
+    if (prefix === undefined) {
+      prefix = runGit(this.baseDir, ["rev-parse", "--show-prefix"]).replace(/\n$/, "");
+      prefixes.set(this, prefix);
+    }
+    return runGit(this.baseDir, ["show", rev + ":" + prefix + filePath, "--"]);
   }
 }

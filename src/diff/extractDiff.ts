@@ -14,7 +14,7 @@ import { isThroughRelation } from "../constants.js";
 export interface ExtractDiffOpts {
   baseRef: string;
   headRef: string;
-  baseDir?: string;
+  baseDir: string;
   config: StaticQLConfig;
   customIndexers?: Record<string, (rec: any) => unknown>;
   validator?: Validator;
@@ -94,12 +94,19 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
 
   /* -------- git diff -------- */
   const diffLines = await provider.diffLines(baseRef, headRef);
-  const gitDirectories = provider instanceof GitDiffProvider
-    ? await Promise.all([resolveDirectory(provider.baseDir), resolveDirectory(baseDir)])
-    : undefined;
-  if (gitDirectories && diffProvider && !path.isAbsolute(baseDir)) {
-    const [providerDir, cwdBase] = gitDirectories;
-    gitDirectories[1] = await resolveGitBaseDirectory(baseDir, providerDir, cwdBase);
+  let gitDirectories: [string, string] | undefined;
+  if (provider instanceof GitDiffProvider) {
+    const normalizedBase = path.normalize(baseDir);
+    const useProviderBase = diffProvider && (normalizedBase === "." || normalizedBase === "." + path.sep);
+    const providerDirectory = resolveDirectory(provider.baseDir);
+    const [providerDir, cwdBase] = await Promise.all([
+      providerDirectory,
+      useProviderBase ? providerDirectory : resolveDirectory(baseDir),
+    ]);
+    const absoluteBase = diffProvider && !useProviderBase && !path.isAbsolute(baseDir)
+      ? await resolveGitBaseDirectory(baseDir, providerDir, cwdBase)
+      : cwdBase;
+    gitDirectories = [providerDir, absoluteBase];
   }
 
   /* -------- main loop ------- */
@@ -154,7 +161,7 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
     const out: Record<string, unknown> = {};
     const source = config.sources[rsc.name];
     const omitted = new Set(Object.keys(source.customIndex ?? {}).filter((key) =>
-      (!runCustomIndexers || !customIndexers[`${rsc.name}.${key}`])
+      !customIndexers[`${rsc.name}.${key}`]
     ));
 
     for (const key of Object.keys(rsc.indexes ?? {})) {
@@ -163,7 +170,7 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
 
       if (customFn) {
         // customIndex
-        out[key] = customFn(rec);
+        out[key] = customFn(rec) ?? [];
       } else {
         // index / relation localKey
         const values = resolveField(rec, key);

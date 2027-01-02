@@ -9,6 +9,25 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("allows subclasses to define prefix and runGit", async () => {
+  class PrefixProvider extends GitDiffProvider {
+    prefix = "subclass/";
+  }
+  class RunGitProvider extends GitDiffProvider {
+    runGit = vi.fn();
+  }
+  vi.mocked(execFileSync).mockReturnValueOnce("site/\n").mockReturnValueOnce("content");
+  const prefixProvider = new PrefixProvider(".");
+  await expect(prefixProvider.gitShow("HEAD", "a.md")).resolves.toBe("content");
+  expect(execFileSync).toHaveBeenLastCalledWith("git", ["show", "HEAD:site/a.md", "--"], expect.anything());
+  expect(prefixProvider.prefix).toBe("subclass/");
+
+  vi.mocked(execFileSync).mockReturnValue("");
+  const runGitProvider = new RunGitProvider(".");
+  await expect(runGitProvider.diffLines("main", "HEAD")).resolves.toEqual([]);
+  expect(runGitProvider.runGit).not.toHaveBeenCalled();
+});
+
 it("passes Git arguments directly and rejects invalid refs before running Git", async () => {
   const provider = new GitDiffProvider(".");
   const file = "dir/a & b.md";
