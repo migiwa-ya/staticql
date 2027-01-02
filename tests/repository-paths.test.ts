@@ -190,3 +190,68 @@ it("resolves every source in definition order after resolving one source", () =>
   expect(all.map(({ name }) => name)).toEqual(["p", "g"]);
   expect(all[1]).toBe(g);
 });
+
+it("forwards the resolver to the default, source and write repositories", () => {
+  const fallback = Object.assign(new R2Repository(bucketWithKeys([])), { setResolver: vi.fn() });
+  const source = Object.assign(new R2Repository(bucketWithKeys([])), { setResolver: vi.fn() });
+  const writer = Object.assign(new R2Repository(bucketWithKeys([])), { setResolver: vi.fn() });
+  const resolver = new Resolver({ pages: { type: "markdown", pattern: "p/*.md", schema: {} } });
+
+  new MultiRepository(fallback, { pages: source }, writer).setResolver(resolver);
+
+  for (const repository of [fallback, source, writer]) {
+    expect(repository.setResolver).toHaveBeenCalledExactlyOnceWith(resolver);
+  }
+});
+
+it("sets the resolver when repositories have no setResolver hook", () => {
+  const fallback = new R2Repository(bucketWithKeys([]));
+  const source = new R2Repository(bucketWithKeys([]));
+  const writer = new R2Repository(bucketWithKeys([]));
+  const multi = new MultiRepository(fallback, { pages: source }, writer);
+
+  expect(() => multi.setResolver(new Resolver({}))).not.toThrow();
+});
+
+it.each([
+  ["index/page.json", "index/*.json"],
+  ["indexer/a.jsonl", "indexer/*.jsonl"],
+])("routes %s through normal source matching", async (file, pattern) => {
+  const fallback = new R2Repository(bucketWithKeys([`default/${file}`]), "default");
+  const source = new R2Repository(bucketWithKeys([`source/${file}`]), "source");
+  const multi = new MultiRepository(fallback, { pages: source });
+  multi.setResolver(new Resolver({ pages: { type: "json", pattern, schema: {} } }));
+
+  await expect(multi.readFile(file)).resolves.toBe(`source/${file}`);
+});
+
+it("reports when no repository matches the listing pattern or read path", async () => {
+  const source = new R2Repository(bucketWithKeys([]));
+  const multi = new MultiRepository(undefined, { pages: source });
+  multi.setResolver(new Resolver({ pages: { type: "markdown", pattern: "p/*.md", schema: {} } }));
+
+  await expect(multi.listFiles("other/*.md")).rejects.toThrow("no repository found for pattern: other/*.md");
+  await expect(multi.readFile("other/a.md")).rejects.toThrow("no repository found for path: other/a.md");
+});
+
+it("removes files and directories through the write repository", async () => {
+  const keys = ["p/a.md", "p/dir/b.md", "p/dir2/c.md"];
+  const readBucket = bucketWithKeys([...keys]);
+  const writeBucket = bucketWithKeys([...keys]);
+  const fallback = new R2Repository(readBucket);
+  const multi = new MultiRepository(fallback, undefined, new R2Repository(writeBucket));
+
+  await multi.removeFile("p/a.md");
+  await multi.removeDir("p/dir");
+
+  expect(writeBucket.keys).toEqual(["p/dir2/c.md"]);
+  expect(readBucket.keys).toEqual(keys);
+});
+
+it("removes an R2 directory with repeated trailing slashes", async () => {
+  const bucket = bucketWithKeys(["dir/a.md", "dir2/b.md"]);
+
+  await new R2Repository(bucket).removeDir("dir///");
+
+  expect(bucket.keys).toEqual(["dir2/b.md"]);
+});

@@ -97,3 +97,61 @@ it.each([299, 300, 301])("checks the GitHub comparison file limit at %i files", 
   if (count < 300) await expect(result).resolves.toHaveLength(count);
   else await expect(result).rejects.toThrow(/may be truncated.*full index rebuild or use GitDiffProvider/i);
 });
+
+it.each([undefined, "test-token"])("sends GitHub compare and contents headers for token %j", async (token) => {
+  const fetchMock = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ files: [] }))
+    .mockResolvedValueOnce(new Response("content"));
+  vi.stubGlobal("fetch", fetchMock);
+  const provider = new GitHubDiffProvider({ repo: "org/repo", token });
+
+  await provider.diffLines("main", "HEAD");
+  await provider.gitShow("HEAD", "post.md");
+
+  const compare = new Headers(fetchMock.mock.calls[0][1]?.headers);
+  const contents = new Headers(fetchMock.mock.calls[1][1]?.headers);
+  expect(compare.get("Accept")).toBe("application/vnd.github.v3+json");
+  expect(contents.get("Accept")).toBe("application/vnd.github.v3.raw");
+  const authorization = token ? `token ${token}` : null;
+  expect(compare.get("Authorization")).toBe(authorization);
+  expect(contents.get("Authorization")).toBe(authorization);
+});
+
+it.each([
+  [{ message: "Comparison unavailable" }, "Comparison unavailable"],
+  [{}, "403"],
+])("reports GitHub compare errors from response %j", async (body, detail) => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json(body, { status: 403 })));
+  const provider = new GitHubDiffProvider({ repo: "org/repo" });
+  await expect(provider.diffLines("main", "HEAD"))
+    .rejects.toThrow(`GitHub API error fetching diff compare: ${detail}`);
+});
+
+it("rejects a GitHub contents 404", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response("Not Found", { status: 404 })));
+  const provider = new GitHubDiffProvider({ repo: "org/repo" });
+  await expect(provider.gitShow("HEAD", "missing.md"))
+    .rejects.toThrow("GitHub API error fetching file missing.md@HEAD: 404");
+});
+
+it("maps a GitHub removal to a deletion", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+    files: [{ status: "removed", filename: "removed.md" }],
+  })));
+  await expect(new GitHubDiffProvider({ repo: "org/repo" }).diffLines("main", "HEAD"))
+    .resolves.toEqual([{ status: "D", path: "removed.md" }]);
+});
+
+it("returns an empty GitHub diff when files is absent", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "identical" })));
+  await expect(new GitHubDiffProvider({ repo: "org/repo" }).diffLines("main", "HEAD"))
+    .resolves.toEqual([]);
+});
+
+it("maps a GitHub rename without previous_filename to an addition", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+    files: [{ status: "renamed", filename: "new.md" }],
+  })));
+  await expect(new GitHubDiffProvider({ repo: "org/repo" }).diffLines("main", "HEAD"))
+    .resolves.toEqual([{ status: "A", path: "new.md" }]);
+});

@@ -1,4 +1,5 @@
-import { describe, expect, test } from "vitest";
+import { resolve } from "node:path";
+import { describe, expect, test, vi } from "vitest";
 import { extractDiff } from "../src/diff/extractDiff.js";
 import type { DiffLine, DiffProvider } from "../src/diff/providers/index.js";
 import type { StaticQLConfig } from "../src/index.js";
@@ -224,3 +225,62 @@ test.each(["content", "./content", "content/", "site/../content"])(
     })).resolves.toEqual([modifiedEntry("a", "New", "Old")]);
   }
 );
+
+test("emits only the Markdown modification that becomes empty with unchanged index fields", async () => {
+  const revisions = [
+    ["p/body.md", "Original body", "Revised body"],
+    ["p/emptied.md", "Original body", ""],
+    ["p/already-empty.md", "", ""],
+    ["data/emptied.yaml", "summary: Original", ""],
+  ];
+  const provider = new InMemoryDiffProvider(
+    revisions.map(([path]) => ({ status: "M", path })),
+    new Map(revisions.flatMap(([path, base, head]) => [[`base:${path}`, base], [`head:${path}`, head]]))
+  );
+
+  await expect(extractDiff({
+    baseRef: "base", headRef: "head", baseDir: "", diffProvider: provider,
+    config: { sources: {
+      pages: { type: "markdown", pattern: "p/*.md", schema: {}, index: { title: {} } },
+      data: { type: "yaml", pattern: "data/*.yaml", schema: {}, index: { title: {} } },
+    } },
+  })).resolves.toEqual([{
+    status: "M", source: "pages", slug: "emptied",
+    fields: { title: [], slug: "emptied" },
+    oldFields: { title: [], slug: "emptied" },
+  }]);
+});
+
+test.each([["A", "head"], ["D", "base"]] as const)(
+  "reads exactly one %s revision from %s",
+  async (status, ref) => {
+    const filePath = "p/a.md";
+    const gitShow = vi.fn(async () => markdown("ignored", "Title"));
+    await extractDiff({
+      baseRef: "base", headRef: "head", baseDir: "", diffProvider: {
+        async diffLines() { return [{ status, path: filePath }]; },
+        gitShow,
+      },
+      config: { sources: { pages: { type: "markdown", pattern: "p/*.md", schema: {} } } },
+    });
+
+    expect(gitShow).toHaveBeenCalledExactlyOnceWith(ref, filePath);
+  }
+);
+
+test("matches an absolute path from a custom diff provider relative to baseDir", async () => {
+  const baseDir = resolve("site");
+  const filePath = resolve(baseDir, "p/sub/a.md");
+  const provider = new InMemoryDiffProvider(
+    [{ status: "M", path: filePath }],
+    new Map([
+      [`head:${filePath}`, markdown("ignored", "New")],
+      [`base:${filePath}`, markdown("ignored", "Old")],
+    ])
+  );
+
+  await expect(extractDiff({
+    baseRef: "base", headRef: "head", baseDir, diffProvider: provider,
+    config: { sources: { pages: { type: "markdown", pattern: "p/*.md", schema: {}, index: { title: {} } } } },
+  })).resolves.toEqual([modifiedEntry("sub--a", "New", "Old")]);
+});

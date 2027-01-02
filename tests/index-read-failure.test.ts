@@ -274,6 +274,14 @@ describe("StorageRepository absence contract", () => {
     }
   });
 
+  it("reads and streams a zero-byte R2 object as an existing file", async () => {
+    files.set("empty", "");
+    const repository = new R2Repository(bucket());
+    await expect(repository.readFile("empty")).resolves.toBe("");
+    await expect(repository.exists("empty")).resolves.toBe(true);
+    expect(await new Response(await repository.openFileStream("empty")).text()).toBe("");
+  });
+
   it("classifies R2 null and distinguishes a missing body", async () => {
     const repository = new R2Repository(bucket());
     await expect(repository.readFile("missing")).resolves.toBe("");
