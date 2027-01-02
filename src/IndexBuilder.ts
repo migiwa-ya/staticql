@@ -180,7 +180,22 @@ export class IndexBuilder {
    * @param diffEntries - List of file change entries.
    */
   async updateIndexesForFiles(diffEntries: DiffEntry[]): Promise<string[]> {
-    let originalEntries = diffEntries.map((entry) => ({ ...entry, slug: String(entry.slug) }));
+    const entries = diffEntries.map((entry) => ({ ...entry, slug: String(entry.slug) }));
+    const replacements = new Map<string, { deleted?: DiffEntry; current?: DiffEntry }>();
+    for (const entry of entries) {
+      const key = JSON.stringify([entry.source, entry.slug]);
+      const pair = replacements.get(key) ?? {};
+      if (entry.status === "D") pair.deleted = entry;
+      else pair.current = entry;
+      replacements.set(key, pair);
+    }
+    let originalEntries = entries.flatMap((entry): DiffEntry[] => {
+      const { deleted, current } = replacements.get(JSON.stringify([entry.source, entry.slug]))!;
+      if (!deleted || !current) return [entry];
+      if (entry !== current) return [];
+      const oldFields = deleted.fields ?? current.oldFields;
+      return [{ ...current, status: "M", ...(oldFields === undefined ? {} : { oldFields }) }];
+    });
     const allSourceConfigs = this.resolver.resolveAll();
     const affectedSlugs = new Map<string, Set<string>>();
     const throughRecordsBySource = new Map<string, Promise<SourceRecord[]>>();
@@ -258,8 +273,11 @@ export class IndexBuilder {
         if (current.has(entry.slug)) {
           if (entry.status !== "D") {
             originalEntries.push(entry);
-          } else if (!entries.some((other) => other.slug === entry.slug && other.status !== "D")) {
-            originalEntries.push({ source, slug: entry.slug, status: "M", oldFields: entry.fields });
+          } else {
+            originalEntries.push({
+              source, slug: entry.slug, status: "M",
+              ...(entry.fields === undefined ? {} : { oldFields: entry.fields }),
+            });
           }
         } else if (previous.has(entry.slug)) {
           originalEntries.push({ ...entry, status: "D", fields: entry.status === "M" ? entry.oldFields : entry.fields });
@@ -638,16 +656,34 @@ export class IndexBuilder {
 
     const previousTargetValues = async (source: string, slug: string, field: string) => {
       const rsc = this.resolver.resolveOne(source);
+      if (field === "") return await previousRef(rsc, slug) ? [String({})] : [];
+      const diff = originalSlugsBySource.get(source)?.has(slug) ? diffMap.get(source)?.get(slug) : undefined;
+      const old = diff?.status === "D" ? diff.fields : diff?.oldFields;
+      if (Object.hasOwn(old ?? {}, field)) return uniqueValues([old?.[field]]);
       if (!await previousRef(rsc, slug)) return [];
-      if (field === "") return [String({})];
-      if (originalSlugsBySource.get(source)?.has(slug)) {
-        const diff = diffMap.get(source)?.get(slug);
-        const old = diff?.status === "D" ? diff.fields : diff?.oldFields;
-        if (Object.hasOwn(old ?? {}, field)) return uniqueValues([old?.[field]]);
+      if (diff) {
         return (await previousFieldRows(rsc, slug, field)).filter(({ vs }) => vs === slug).map(({ v }) => v);
       }
       const [record] = await loadCurrent(source, [slug]);
       return record ? resolveIndexValues(record, field, undefined) : [];
+    };
+
+    const relationMayHaveChanged = async (
+      rsc: RSC, relation: NonNullable<RSC["relations"]>[string], article: SourceRecord
+    ) => {
+      const { slug } = article;
+      if (originalSlugsBySource.get(relation.to)?.has(slug)) return true;
+      const through = isThroughRelation(relation);
+      if (through && originalSlugsBySource.has(relation.through)) return true;
+      if (!originalSlugsBySource.get(rsc.name)?.has(slug)) return false;
+      const key = through ? relation.sourceLocalKey : relation.localKey;
+      if (key === "slug") return false;
+      const oldFields = diffMap.get(rsc.name)?.get(slug)?.oldFields;
+      const previous = Object.hasOwn(oldFields ?? {}, key)
+        ? uniqueValues([oldFields?.[key]])
+        : uniqueValues((await previousFieldRows(rsc, slug, key)).map(({ v }) => v));
+      const current = new Set(resolveField(article, key));
+      return previous.length !== current.size || previous.some((value) => !current.has(value));
     };
 
     // Read old rows across all sources before rewriting any of their indexes.
@@ -707,7 +743,8 @@ export class IndexBuilder {
           let kept = previous.filter(({ v, vs }) =>
             vs === slug && !items.has(JSON.stringify([v, slug])) && !oldValues.has(v));
           const [relation, ...path] = field.split(".");
-          if (kept.length && Object.hasOwn(relations, relation)) {
+          if (kept.length && Object.hasOwn(relations, relation) &&
+              await relationMayHaveChanged(rsc, relations[relation], original)) {
             const oldTargetValues = new Set(await previousTargetValues(relations[relation].to, slug, path.join(".")));
             kept = kept.filter(({ v }) => !oldTargetValues.has(v));
           }

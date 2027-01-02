@@ -80,6 +80,11 @@ files, a full build follows the first file's shape. Incremental updates can
 produce different indexes, so clear the existing indexes and rebuild with
 `saveIndexes()`.
 
+Pass the same `customIndexers` used for a full build to both `extractDiff` and
+incremental updates. Omitting them can leave stale computed values or remove
+valid ones, requiring a rebuild. A relation name may match its own `localKey`
+but must differ from all other article field names in its source.
+
 ## Usage
 
 ### Initialize StaticQL
