@@ -74,7 +74,11 @@ Create a `staticql.config.json` to declare your data sources and indexes.
 ```
 
 A `*` in a source pattern also matches files in subfolders. File names must not
-contain `--` because slugs use it as a folder separator.
+contain `--` because slugs use it as a folder separator. For `*` sources, use
+one article per file and avoid mixing single articles with arrays. With mixed
+files, a full build follows the first file's shape. Incremental updates can
+produce different indexes, so clear the existing indexes and rebuild with
+`saveIndexes()`.
 
 ## Usage
 

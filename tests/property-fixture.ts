@@ -61,3 +61,15 @@ export function fileDiff<T>(
     },
   });
 }
+
+export async function indexRows(repo: FsRepository, sourceField: string) {
+  const files = await indexFiles(repo);
+  return Object.entries(files).flatMap(([path, content]) =>
+    path.startsWith(`index/${sourceField}/`) && path.endsWith("/_index.jsonl")
+      ? content.split("\n").filter(Boolean).flatMap((line) => {
+        const { v, vs, ref } = JSON.parse(line);
+        return Object.keys(ref).map((slug) => JSON.stringify([v, vs, slug]));
+      })
+      : []
+  ).sort();
+}

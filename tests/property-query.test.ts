@@ -18,23 +18,28 @@ it.each([203, 415, 832])("matches direct filtering, sorting and cursor slices (s
   const operand = String(pick(values));
   const prefix = String(pick(["", "a", "日", "😀", "1"]));
   const members = ["", "日本", "😀", "10", operand];
-  for (const op of ["eq", "startsWith", "in"] as const) {
+  const searches = [
+    ...[...new Set([operand, "😀", "日本", ""])].map((term) => ({ op: "eq" as const, term })),
+    { op: "startsWith" as const, term: prefix },
+    { op: "in" as const, term: operand },
+  ];
+  for (const { op, term } of searches) {
     for (const direction of ["asc", "desc"] as const) {
       const wanted = rows.filter(({ value }) => {
-        if (op === "eq") return String(value) === operand;
-        if (op === "startsWith") return String(value).startsWith(prefix);
+        if (op === "eq") return String(value) === term;
+        if (op === "startsWith") return String(value).startsWith(term);
         return members.includes(String(value));
       }).sort((a, b) => (ordinal(String(a.rank), String(b.rank)) || ordinal(a.slug, b.slug)) *
         (direction === "asc" ? 1 : -1)).map(({ slug }) => slug);
       const size = op === "eq" ? 1 : 3;
       const query = () => {
         const q = sql.from<SourceRecord, "value" | "rank">("p").orderBy("rank", direction).pageSize(size);
-        return op === "in" ? q.where("value", op, members) : q.where("value", op, op === "eq" ? operand : prefix);
+        return op === "in" ? q.where("value", op, members) : q.where("value", op, term);
       };
       if (!wanted.length) expect((await query().exec()).data, `${op} ${direction}: no matches`).toEqual([]);
       let cursor: string | undefined;
       for (let start = 0; start < wanted.length; start += size) {
-        const step = `${op} ${direction}, offset ${start}, operands ${JSON.stringify({ operand, prefix, members })}`;
+        const step = `${op} ${direction}, offset ${start}, operands ${JSON.stringify(op === "in" ? members : term)}`;
         const page = await query().cursor(cursor).exec();
         expect(page.data.map(({ slug }) => slug), step).toEqual(wanted.slice(start, start + size));
         expect(page.pageInfo.hasNextPage, step).toBe(start + size < wanted.length);

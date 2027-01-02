@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { defineStaticQL, type DiffEntry, type StaticQLConfig } from "../src/index.js";
 import type { SourceRecord, Relation } from "../src/types.js";
-import { fileDiff, indexFiles, inWorkspace, seeded, source, writeJson } from "./property-fixture.js";
+import { fileDiff, indexFiles, indexRows, inWorkspace, seeded, source, writeJson } from "./property-fixture.js";
 
 it.each([["json", 817], ["yaml", 818]] as const)(
   "ignores later wildcard arrays in %s builds and updates (seed %i)", async (type, seed) => inWorkspace(async (repo) => {
@@ -37,42 +37,45 @@ it.each([["json", 817], ["yaml", 818]] as const)(
     expect(await indexFiles(current), "replace a skipped array through extractDiff").toEqual(await indexFiles(full));
 
     await current.removeFile(article);
-    await sql.getIndexer().updateIndexesForFiles(await fileDiff(config, article, single, undefined, { encode }));
-    expect(await indexFiles(current), "remove only the first object from the index").toEqual({});
+    await current.removeDir("index");
+    await sql.saveIndexes();
+    expect(await indexRows(current, "p.slug")).toEqual(['["c","c","c"]']);
+    expect(await indexRows(current, "p.name")).toEqual(['["also hidden","c","c"]']);
 
     await current.writeFile(article, encode(single));
-    await sql.getIndexer().updateIndexesForFiles(await fileDiff(config, article, undefined, single, { encode }));
-    expect(await indexFiles(current), "restore the first object to the index").toEqual(await indexFiles(full));
+    await current.removeDir("index");
+    await sql.saveIndexes();
+    expect(await indexFiles(current), "rebuild with the first object restored").toEqual(initial);
   })
 );
 
-it.each([901, 902, 903])("retains custom rows on sparse callback-free updates (seed %i)", async (seed) => inWorkspace(async (repo) => {
-  const pick = seeded(seed);
-  const alias = pick(["herb", "薬草", "🌿"]);
-  const config = { sources: { p: { ...source("p/*.json"), customIndex: { tags: { indexDepth: pick([1, 2, 3] as const) } } } } };
-  const before = { category: alias };
-  const after = { ...before, tags: ["mint"] };
-  const current = repo("current");
-  const warn = vi.fn();
-  const sql = defineStaticQL(config)({ repository: current, options: { logger: { warn, info: vi.fn(), error: vi.fn(), debug: vi.fn() } } });
-  const callbacks = { "p.tags": (row: SourceRecord) => row.category };
-  await writeJson(current, { "p/a.json": before, "p/b.json": before });
-  await sql.saveIndexes(callbacks);
-  await writeJson(current, { "p/a.json": after, "p/b.json": after });
-  const diff: DiffEntry[] = (await Promise.all(["p/a.json", "p/b.json"].map((path) =>
-    fileDiff(config, path, before, after)
-  ))).flat().map((entry) => {
-    if (seed === 901) return { ...entry, fields: undefined };
-    if (seed === 902) return { ...entry, oldFields: undefined };
-    return { ...entry, status: "A" };
-  });
-  await sql.getIndexer().updateIndexesForFiles(JSON.parse(JSON.stringify(diff)));
-  const full = repo("full");
-  await writeJson(full, { "p/a.json": after, "p/b.json": after });
-  await defineStaticQL(config)({ repository: full }).saveIndexes(callbacks);
-  expect(await indexFiles(current), JSON.stringify(diff)).toEqual(await indexFiles(full));
-  expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('custom index "p.tags": no callback'));
-}));
+it.each([[901, "herb", 1], [902, "薬草", 2], [903, "🌿", 3]] as const)(
+  "retains custom rows on sparse callback-free updates (case %i)", async (caseId, alias, indexDepth) => inWorkspace(async (repo) => {
+    const config = { sources: { p: { ...source("p/*.json"), customIndex: { tags: { indexDepth } } } } };
+    const before = { category: alias };
+    const after = { ...before, tags: ["mint"] };
+    const current = repo("current");
+    const warn = vi.fn();
+    const sql = defineStaticQL(config)({ repository: current, options: { logger: { warn, info: vi.fn(), error: vi.fn(), debug: vi.fn() } } });
+    const callbacks = { "p.tags": (row: SourceRecord) => row.category };
+    await writeJson(current, { "p/a.json": before, "p/b.json": before });
+    await sql.saveIndexes(callbacks);
+    await writeJson(current, { "p/a.json": after, "p/b.json": after });
+    const diff: DiffEntry[] = (await Promise.all(["p/a.json", "p/b.json"].map((path) =>
+      fileDiff(config, path, before, after)
+    ))).flat().map((entry) => {
+      if (caseId === 901) return { ...entry, fields: undefined };
+      if (caseId === 902) return { ...entry, oldFields: undefined };
+      return { ...entry, status: "A" };
+    });
+    await sql.getIndexer().updateIndexesForFiles(JSON.parse(JSON.stringify(diff)));
+    const full = repo("full");
+    await writeJson(full, { "p/a.json": after, "p/b.json": after });
+    await defineStaticQL(config)({ repository: full }).saveIndexes(callbacks);
+    expect(await indexFiles(current), JSON.stringify(diff)).toEqual(await indexFiles(full));
+    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('custom index "p.tags": no callback'));
+  })
+);
 
 it("matches a full build after computed values cross JSON (seed 781)", async () => inWorkspace(async (repo) => {
   const pick = seeded(781);
@@ -121,7 +124,7 @@ it.each(relations.map((relation, i) => ({ relation, type: relation.type, seed: 5
     } };
     const callbacks = { "docs.title": (r: SourceRecord) =>
       [r.g].flat().filter(Boolean).map((target) => target.name) };
-    const files = {
+    const files: Record<string, { g?: string; title?: string; name?: string; owner?: string; target?: string }> = {
       "docs/a.json": { g: "one", title: pick(["a", "ab", ""]) },
       "docs/blog/b.json": { g: "one", title: pick(["b", "あ", "😀"]) },
       "docs/blog/keep.json": { g: "one", title: "keep" },
@@ -140,18 +143,39 @@ it.each(relations.map((relation, i) => ({ relation, type: relation.type, seed: 5
       ["docs/blog/b.json", undefined],
     ] as const;
     for (const [step, [path, after]] of changes.entries()) {
-      const indexed = files as Record<string, unknown>;
-      const diff = await fileDiff(config, path, indexed[path], after);
+      const diff = await fileDiff(config, path, files[path], after);
       if (after === undefined) {
-        delete indexed[path];
+        delete files[path];
         await current.removeFile(path);
       } else {
-        indexed[path] = after;
+        files[path] = after;
         await writeJson(current, { [path]: after });
       }
       await indexer.updateIndexesForFiles(diff.map((entry) =>
         entry.status === "D" ? entry : { ...entry, status: step === 1 ? "A" : "M", fields: undefined, oldFields: undefined }
       ));
+      const inputs = Object.entries(files);
+      const docs = inputs.filter(([path]) => path.startsWith("docs/"));
+      const targets = inputs.filter(([path]) => path.startsWith("target/"));
+      const links = inputs.filter(([path]) => path.startsWith("links/"));
+      const slug = (path: string) => path.slice(path.indexOf("/") + 1, -5).replaceAll("/", "--");
+      const joined = docs.flatMap(([docPath, doc]) => {
+        const matches = targets.filter(([targetPath, target]) => {
+          if (relation.type === "hasMany") return target.owner === doc.g;
+          if (relation.type === "hasOneThrough" || relation.type === "hasManyThrough") {
+            return links.some(([, link]) => link.owner === doc.g && link.target === slug(targetPath));
+          }
+          return slug(targetPath) === doc.g;
+        });
+        return matches.map(([targetPath, target]) => ({ doc: slug(docPath), target: slug(targetPath), name: target.name }));
+      });
+      expect(await indexRows(current, "docs.g.name"), `step ${step + 1}`).toEqual(
+        joined.map(({ doc, target, name }) => JSON.stringify([name, target, doc])).sort()
+      );
+      const titles = [...docs.map(([path, row]) => ({ doc: slug(path), name: row.title })), ...joined];
+      expect(await indexRows(current, "docs.title"), `step ${step + 1}`).toEqual(
+        [...new Set(titles.map(({ doc, name }) => JSON.stringify([name, doc, doc])))].sort()
+      );
       const full = repo(`full-${step}`);
       await writeJson(full, files);
       await defineStaticQL(config)({ repository: full }).saveIndexes(callbacks);

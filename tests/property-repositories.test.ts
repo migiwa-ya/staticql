@@ -110,6 +110,7 @@ it("matches Fs across storage backends and after offline prefetch (seed 3125)", 
         ["by slug", query().where("slug", "in", Object.keys(articles).map((_, i) => String(i)))],
         ["empty prefix", query().where("empty", "startsWith", "")],
         ["emoji match", query().where("value", "eq", "😀")],
+        ["Japanese match", query().where("value", "eq", "日本")],
         ["empty match", query().where("value", "eq", "")],
         ["members sorted", query().where("value", "in", ["日本", "10", "2"]).orderBy("rank", "desc")],
       ] as const) {
@@ -122,7 +123,16 @@ it("matches Fs across storage backends and after offline prefetch (seed 3125)", 
       return results;
     };
     const expected = await check(fs, "Fs");
-    expect(expected[1], "Fs: empty prefix includes every article").toHaveLength(values.length);
+    const rows = Object.entries(articles).map(([path, row]) => ({ slug: path.slice(2, -5), ...row }));
+    const matching = (term: string) => rows.filter(({ value }) => value === term);
+    const members = rows.filter(({ value }) => ["日本", "10", "2"].includes(String(value)))
+      .sort((a, b) => {
+        const left = String(a.rank);
+        const right = String(b.rank);
+        return left < right ? 1 : left > right ? -1 : Number(b.slug) - Number(a.slug);
+      });
+    const fromInput = [rows, rows, matching("😀"), matching("日本"), matching(""), members];
+    expect(expected, "Fs and input").toEqual(fromInput);
     for (const [name, repository] of [
       ["Fetch", new FetchRepository("/property/")],
       ["Fetch+gzip", new FetchRepository("/property/", { preferGzip: true })],
@@ -132,13 +142,17 @@ it("matches Fs across storage backends and after offline prefetch (seed 3125)", 
       )), "site")],
       ["Script", script],
     ] as const) {
-      expect(await check(repository, name), name).toEqual(expected);
+      const results = await check(repository, name);
+      expect(results, name).toEqual(expected);
+      expect(results, name).toEqual(fromInput);
     }
     expect(request.mock.calls.some(([url]) => url.endsWith(".gz"))).toBe(true);
     const offline = cached(new FetchRepository("/property/"));
     await prefetch(offline, Object.keys(files));
     request.mockClear().mockRejectedValue(new Error("offline"));
-    expect(await check(offline, "Cached+prefetch")).toEqual(expected);
+    const offlineResults = await check(offline, "Cached+prefetch");
+    expect(offlineResults).toEqual(expected);
+    expect(offlineResults).toEqual(fromInput);
     expect(request).not.toHaveBeenCalled();
   } finally {
     vi.unstubAllGlobals();

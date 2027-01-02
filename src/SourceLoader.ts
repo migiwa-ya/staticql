@@ -46,7 +46,7 @@ export class SourceLoader<T extends SourceRecord> {
     if (!rsc.pattern.includes("*") || (rsc.type !== "json" && rsc.type !== "yaml")) return;
     const files = await this.readSourceFiles(rsc, true);
     if (files.some(({ parsed }) => Array.isArray(parsed))) {
-      return this.collectSourceRecords(rsc, files);
+      return this.collectSourceRecords(rsc, files, false);
     }
   }
 
@@ -64,10 +64,15 @@ export class SourceLoader<T extends SourceRecord> {
     return files;
   }
 
-  private collectSourceRecords(rsc: RSC, files: Awaited<ReturnType<SourceLoader<T>["readSourceFiles"]>>): T[] {
+  private collectSourceRecords(
+    rsc: RSC,
+    files: Awaited<ReturnType<SourceLoader<T>["readSourceFiles"]>>,
+    validateSkippedArrays = true
+  ): T[] {
     const skipArrays = rsc.pattern.includes("*") && !Array.isArray(files[0]?.parsed);
     return files.flatMap(({ path, parsed }) => {
       if (skipArrays && Array.isArray(parsed)) {
+        if (validateSkippedArrays) this.validateSourceFile(parsed, path, rsc);
         if (!this.warnedArraySources.has(rsc.name)) {
           this.logger?.warn?.(`[SourceLoader] Skipping array files in source "${rsc.name}": first file is a single record`);
           this.warnedArraySources.add(rsc.name);
