@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import { extractDiff } from "../src/diff/extractDiff.js";
 import type { DiffLine, DiffProvider } from "../src/diff/providers/index.js";
 import type { StaticQLConfig } from "../src/index.js";
+import { SourceConfigResolver } from "../src/SourceConfigResolver.js";
 
 class InMemoryDiffProvider implements DiffProvider {
   constructor(
@@ -158,4 +159,19 @@ describe("extractDiff relation-derived fields (#69)", () => {
       oldFields: { slug: "a", name: ["old"] },
     }]);
   });
+});
+
+test.each([
+  ["p/*.md", "p/sub/x.md", "sub--x"],
+  ["p/**/*.md", "p/x.md", "x"],
+  ["p/**/*.md", "p/sub/x.md", "sub--x"],
+  ["p/*/part*.md", "p/sub/deep/part-one/x.md", "sub--deep--part-one--x"],
+  ["p/exact.md", "p/exact.md", "exact"],
+  ["p/exact.md", "p/sub/exact.md", ""],
+  ["p/*.md", "p/sub/x.txt", ""],
+])("S3 extractDiff matches the source listing for %s and %s", async (pattern, filePath, slug) => {
+  const listed = SourceConfigResolver.sourceFilePatternTest(pattern, filePath);
+  expect(listed).toBe(Boolean(slug));
+  expect(await diff("A", filePath, pattern, "markdown", markdown("custom", "Title")))
+    .toEqual(listed ? [entry("A", slug, "Title")] : []);
 });

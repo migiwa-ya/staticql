@@ -54,7 +54,7 @@ export async function extractDiff(opts: ExtractDiffOpts): Promise<DiffEntry[]> {
     ).replace(/^\//, "");
 
     const rsc = resolved.find((s) => {
-      return Resolver.patternTest(s.pattern, filePathBase);
+      return Resolver.sourceFilePatternTest(s.pattern, filePathBase);
     });
 
     if (!rsc) continue;

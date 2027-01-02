@@ -137,7 +137,7 @@ async function collectTargets(config: StaticQLConfig, dataDir: string): Promise<
     const listedPaths = await repository.listFiles(source.pattern);
     for (const listedPath of listedPaths) {
       const relativePath = toPosixPath(listedPath);
-      if (!SourceConfigResolver.patternTest(source.pattern, relativePath)) continue;
+      if (!SourceConfigResolver.sourceFilePatternTest(source.pattern, relativePath)) continue;
       validateRelativePath(relativePath);
       const absolutePath = path.resolve(dataDir, relativePath);
       if (!isAtOrWithin(dataDir, absolutePath)) throw new Error(`data_dir の外を指す対象 path です: ${relativePath}`);

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -397,15 +397,16 @@ describe("incremental deletion views (C5)", () => {
   });
 });
 
-describe("incremental missing-relation errors (E3)", () => {
-  it("rejects an empty first direct lookup with the existing message", async () => {
+describe("incremental missing relations (E3)", () => {
+  it("matches full indexes for an empty first direct lookup", async () => {
     const config: StaticQLConfig = { sources: {
       s: source("s", ["bySlug.name"], { bySlug }), t: source("t", ["name"]),
     } };
     const fixture = await createFixture(config, { t: directTargets });
-    writeRecord(fixture.root, "s", { slug: "two", rel: ["missing"] });
-    await expect(fixture.staticql.getIndexer().updateIndexesForFiles([{ status: "A", source: "s", slug: "two" }]))
-      .rejects.toThrow("[s] is trying to relate to a non-existent [t] source, or there is an inconsistency in the index. Please check and correct the existence of the difference file and source file, or rebuild the index.");
+    const added = { slug: "two", rel: ["missing"] };
+    writeRecord(fixture.root, "s", added);
+    await fixture.staticql.getIndexer().updateIndexesForFiles([{ status: "A", source: "s", slug: "two" }]);
+    await expectMatchesFull(fixture.staticql, config, { t: directTargets, s: [added] }, [], true);
   });
 
   it("allows an empty second direct lookup to an already loaded source", async () => {
@@ -442,12 +443,13 @@ describe("incremental missing-relation errors (E3)", () => {
     ]);
   });
 
-  it("preserves the missing through index lines error", async () => {
+  it("matches full indexes for missing through index lines", async () => {
     const config = deletionConfig(false);
     const fixture = await createFixture(config, { t: deletionData.t, w: deletionData.w });
-    writeRecord(fixture.root, "s", { slug: "two", owner: "KEY-missing" });
-    await expect(fixture.staticql.getIndexer().updateIndexesForFiles([{ status: "A", source: "s", slug: "two" }]))
-      .rejects.toThrow("[s] failed to find index lines for through relation: source=t, field=owner");
+    const added = { slug: "two", owner: "KEY-missing" };
+    writeRecord(fixture.root, "s", added);
+    await fixture.staticql.getIndexer().updateIndexesForFiles([{ status: "A", source: "s", slug: "two" }]);
+    await expectMatchesFull(fixture.staticql, config, { t: deletionData.t, w: deletionData.w, s: [added] }, [], true);
   });
 });
 
@@ -1210,5 +1212,66 @@ describe("incremental relation propagation from added targets (#79)", () => {
       { source: "s", field: "r.name", value: "keep", slugs: ["one"] },
       { source: "s", field: "r.name", value: "remove", slugs: [] },
     ], true);
+  });
+});
+
+describe("S2 incremental missing references", () => {
+  it.each(["hasOne", "hasMany", "belongsTo", "belongsToMany"] as const)(
+    "matches full indexes for missing and partial %s references by id", async (type) => {
+      const config: StaticQLConfig = { sources: {
+        s: source("s", ["r.name"], { r: { type, to: "t", localKey: "ids", foreignKey: "id" } }),
+        t: source("t", ["id", "name"]),
+      } };
+      const fixture = await createFixture(config, { t: directTargets });
+      const added = { slug: "two", ids: ["missing"] };
+      writeRecord(fixture.root, "s", added);
+      await fixture.staticql.getIndexer().updateIndexesForFiles([{ status: "A", source: "s", slug: "two" }]);
+      await expectMatchesFull(fixture.staticql, config, { t: directTargets, s: [added] }, [], true);
+
+      const updated = { ...added, ids: ["missing", "ID-a"] };
+      writeRecord(fixture.root, "s", updated);
+      await fixture.staticql.getIndexer().updateIndexesForFiles([{ status: "M", source: "s", slug: "two" }]);
+      await expectMatchesFull(fixture.staticql, config, { t: directTargets, s: [updated] }, [], true);
+    }
+  );
+
+  it.each(["hasOneThrough", "hasManyThrough"] as const)(
+    "matches full indexes for missing and partial %s references at both steps", async (type) => {
+      const config: StaticQLConfig = { sources: {
+        s: source("s", ["chain.name"], { chain: throughRelation(type) }),
+        t: source("t", ["owner", "target"]), w: source("w", ["code", "name"]),
+      } };
+      const data = { t: throughTargets.t, w: [throughTargets.w[0]] };
+      const fixture = await createFixture(config, data);
+      const added = { slug: "two", owner: ["missing", "OWNER-z"] };
+      writeRecord(fixture.root, "s", added);
+      await fixture.staticql.getIndexer().updateIndexesForFiles([{ status: "A", source: "s", slug: "two" }]);
+      await expectMatchesFull(fixture.staticql, config, { ...data, s: [added] }, [], true);
+
+      const updated = { ...added, owner: [...added.owner, "OWNER-a"] };
+      writeRecord(fixture.root, "s", updated);
+      await fixture.staticql.getIndexer().updateIndexesForFiles([{ status: "M", source: "s", slug: "two" }]);
+      await expectMatchesFull(fixture.staticql, config, { ...data, s: [updated] }, [], true);
+    }
+  );
+
+  it("propagates a repository read error during a relation lookup", async () => {
+    const config: StaticQLConfig = { sources: {
+      s: source("s", ["bySlug.name"], { bySlug }), t: source("t", ["name"]),
+    } };
+    const fixture = await createFixture(config, { t: directTargets });
+    writeRecord(fixture.root, "s", { slug: "two", rel: ["a", "missing"] });
+    const readError = new Error("index read failed");
+    const open = FsRepository.prototype.openFileStream;
+    const spy = vi.spyOn(FsRepository.prototype, "openFileStream").mockImplementation(function (this: FsRepository, file) {
+      if (file.startsWith("index/t.slug/")) throw readError;
+      return open.call(this, file);
+    });
+    try {
+      await expect(fixture.staticql.getIndexer().updateIndexesForFiles([{ status: "A", source: "s", slug: "two" }]))
+        .rejects.toBe(readError);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

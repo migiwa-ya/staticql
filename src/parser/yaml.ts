@@ -6,6 +6,30 @@ function closesQuote(text: string, index: number, quote: string): boolean {
   return backslashes % 2 === 0;
 }
 
+const quotedPrefix = /^(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^']|'')*'(?!'))/;
+const doubleQuoteEscapes: Record<string, string> = {
+  '"': '"', "\\": "\\", "/": "/", n: "\n", t: "\t", r: "\r", "0": "\0",
+};
+
+function decodeQuotedScalar(text: string): string | undefined {
+  if (text.match(quotedPrefix)?.[0] !== text) return undefined;
+  const body = text.slice(1, -1);
+  if (text[0] === "'") return body.replace(/''/g, "'");
+  return body.replace(/\\(u[\da-fA-F]{4}|x[\da-fA-F]{2}|["\\/ntr0])/g, (_, escape: string) =>
+    escape.length === 1 ? doubleQuoteEscapes[escape] : String.fromCharCode(parseInt(escape.slice(1), 16)));
+}
+
+function mappingSeparator(text: string, listItem = false): number {
+  const trimmed = text.trimStart();
+  if (trimmed[0] === '"' || trimmed[0] === "'") {
+    const quoted = trimmed.match(quotedPrefix)?.[0];
+    const separator = quoted && trimmed.slice(quoted.length).match(/^\s*:/);
+    if (quoted && separator) return text.length - trimmed.length + quoted.length + separator[0].length - 1;
+    if (listItem) return -1;
+  }
+  return listItem ? text.search(/:(?=\s|$)/) : text.indexOf(":");
+}
+
 function splitInlineArray(text: string): string[] {
   const items: string[] = [];
   let quote: string | undefined;
@@ -142,7 +166,7 @@ export function parseYAML({ rawContent }: { rawContent: string }): any {
 
       idx++;
       if (line.trim().startsWith("- ")) continue;
-      const separator = line.indexOf(":");
+      const separator = mappingSeparator(line);
       if (separator !== -1) parseMapping(result, line, currentIndent, separator);
     }
 
@@ -152,7 +176,12 @@ export function parseYAML({ rawContent }: { rawContent: string }): any {
   function parseMapping(
     result: Record<string, any>, line: string, indent: number, separator: number
   ): void {
-    const key = line.slice(0, separator).trim();
+    const rawKey = line.slice(0, separator).trim();
+    const quotedKey = decodeQuotedScalar(rawKey);
+    const key = quotedKey ?? rawKey;
+    if (quotedKey === "__proto__") {
+      Object.defineProperty(result, key, { value: undefined, writable: true, enumerable: true, configurable: true });
+    }
     let value = line.slice(separator + 1).trim();
 
     if (value.startsWith("[") && !value.endsWith("]")) {
@@ -184,7 +213,7 @@ export function parseYAML({ rawContent }: { rawContent: string }): any {
       parts.push(line);
       if (line.endsWith("]")) break;
     }
-    return parts.join(" ").replace(/\s+/g, " ").trim();
+    return parts.join("\n").trim();
   }
 
   function parseArrayBlock(minIndent: number): any[] {
@@ -201,29 +230,34 @@ export function parseYAML({ rawContent }: { rawContent: string }): any {
 
       idx++;
       const itemLine = line.slice(marker[0].length).trim();
-      const quotedScalar = /^(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')$/.test(itemLine);
-      const separator = quotedScalar ? -1 : itemLine.search(/:(?=\s|$)/);
+      const separator = itemLine.startsWith("[") && itemLine.endsWith("]")
+        ? -1
+        : mappingSeparator(itemLine, true);
       if (separator === -1) {
         arr.push(parseValue(itemLine));
       } else {
         const obj: Record<string, any> = {};
         parseMapping(obj, itemLine, marker[0].length, separator);
-        Object.assign(obj, parseBlock(marker[0].length));
-        arr.push(obj);
+        arr.push({ ...obj, ...parseBlock(marker[0].length) });
       }
     }
     return arr;
   }
 
   function parseValue(val: string): any {
+    const quoted = decodeQuotedScalar(val);
+    if (quoted !== undefined) return quoted;
+
     if (val === "true") return true;
     if (val === "false") return false;
     if (/^-?\d+(\.\d+)?$/.test(val)) return Number(val);
 
     if (val.startsWith("[") && val.endsWith("]")) {
       return splitInlineArray(val.slice(1, -1))
-        .map((s) => s.replace(/^[\s'"]+|[\s'"]+$/g, ""))
-        .filter((s) => s.length > 0);
+        .map((item) => item.trim())
+        .filter(Boolean)
+        .map((item) => decodeQuotedScalar(item.replace(/\n+/g, " ")) ??
+          (val.includes("\n") ? item.replace(/\s+/g, " ") : item));
     }
 
     if (val === 'null') return null;

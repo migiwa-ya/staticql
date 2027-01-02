@@ -73,6 +73,9 @@ Create a `staticql.config.json` to declare your data sources and indexes.
 }
 ```
 
+A `*` in a source pattern also matches files in subfolders. File names must not
+contain `--` because slugs use it as a folder separator.
+
 ## Usage
 
 ### Initialize StaticQL
